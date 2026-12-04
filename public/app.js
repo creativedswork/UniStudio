@@ -247,14 +247,14 @@ function media({ url, sample, kind }, label) {
   } else element.append(icon(kind || "model"));
   return element;
 }
-function tile({ name, subtitle, url, model, sample, kind = "model", empty, detail, onClick }) {
+function tile({ name, subtitle, url, model, sample, kind = "model", empty, detail, onClick, nodeId }) {
   const card = node("button", `node tile${empty ? " empty" : ""}`);
   card.type = "button";
   card.append(media({ url, sample, kind }, name), node("strong", "tile-name", name), node("span", "tile-meta", subtitle));
-  card.onclick = onClick ?? (() => inspect({ title: name, note: detail || subtitle, image: kind === "photo" ? url : undefined, model, sample }));
+  card.onclick = onClick ?? (() => inspect({ title: name, note: detail || subtitle, image: kind === "photo" ? url : undefined, model, sample, nodeId }));
   return ports(card);
 }
-function inspect({ title, note, image, model, sample, views = [], files = [] }) {
+function inspect({ title, note, image, model, sample, views = [], files = [], nodeId }) {
   if (closePreview) closePreview();
   const version = ++inspectionVersion;
   const dialog = $("inspector");
@@ -278,7 +278,7 @@ function inspect({ title, note, image, model, sample, views = [], files = [] }) 
     try {
       const module = await previewModule();
       if (version !== inspectionVersion) return;
-      const dispose = await module.openPreview(target, { model, sample });
+      const dispose = await module.openPreview(target, { model, sample, nodeId });
       if (version !== inspectionVersion) dispose();
       else closePreview = dispose;
     } catch {
@@ -435,17 +435,44 @@ function budgetDisplay(stage) {
   return group;
 }
 
-function geometryRow(stage) {
+function geometryRow(stage, structuralPreview) {
   const group = node("section", "row group");
   const title = node("div", "section-title", "几何");
   const models = stage.objects ?? [];
   title.append(node("span", "", models.length ? `${models.length} 个对象` : "结构预览"));
   const cards = node("div", "cards geometry-cards");
   if (stage.render) cards.append(tile({ name: "结构预览", subtitle: `第 ${stage.iteration} 版`, url: stage.render, model: stage.glb, kind: "photo" }));
-  for (const model of models) cards.append(tile({
-    name: model.label, subtitle: objects[model.status] || model.status, detail: model.description,
-    sample: model.sample, ...(model.url ? { url: model.url, kind: "photo" } : {}),
-  }));
+  const targets = new Map();
+  for (const model of models) {
+    const canPreview = structuralPreview && model.status === "built";
+    const sourceNote = canPreview && structuralPreview.phase === "composition"
+      ? `预览来自第 ${structuralPreview.iteration} 版构图白模` : undefined;
+    const card = tile({
+      name: model.label, subtitle: objects[model.status] || model.status,
+      detail: [model.description, sourceNote].filter(Boolean).join(" · "),
+      model: canPreview ? structuralPreview.glb : undefined,
+      nodeId: canPreview ? model.id : undefined,
+      sample: model.sample, ...(model.url ? { url: model.url, kind: "photo" } : {}),
+    });
+    if (canPreview) {
+      const display = card.querySelector(".media");
+      display.title = sourceNote || `第 ${structuralPreview.iteration} 版几何预览`;
+      targets.set(model.id, { display, label: model.label });
+    }
+    cards.append(card);
+  }
+  if (targets.size) void previewModule()
+    .then(module => module.objectThumbnails(structuralPreview.glb, [...targets.keys()]))
+    .then(thumbnails => {
+      for (const [id, src] of thumbnails) {
+        const { display, label } = targets.get(id);
+        if (!display.isConnected) continue;
+        const image = node("img");
+        image.src = src;
+        image.alt = label;
+        display.replaceChildren(image);
+      }
+    }).catch(() => {});
   if (!cards.children.length) cards.append(tile({ name: "正在构建几何", subtitle: "等待首个结构产物" }));
   group.append(title);
   const budget = budgetDisplay(stage);
@@ -605,8 +632,12 @@ function render() {
     if (budgetsOpen && agent.querySelector(".agent-budgets")) agent.querySelector(".agent-budgets").open = true;
     layout.push(agent);
     for (const stage of Object.values(state.stages)) {
-      layout.push(syncRow(stage.phase, { stage, active: state.phase === stage.phase, busy: stage.ready && state.busy },
-        () => stage.phase === "geometry" ? geometryRow(stage) : stageRow(stage)));
+      const composition = state.stages.composition;
+      const preview = stage.phase === "geometry" && (stage.glb ? stage :
+        (state.phase !== "geometry" && composition?.glb && composition.iteration >= stage.iteration &&
+          composition.revisionId === stage.revisionId ? composition : undefined));
+      layout.push(syncRow(stage.phase, { stage, previewUrl: preview?.glb, active: state.phase === stage.phase, busy: stage.ready && state.busy },
+        () => stage.phase === "geometry" ? geometryRow(stage, preview) : stageRow(stage)));
       if (stage.attachments?.length) layout.push(syncRow(`${stage.phase}-assets`, stage.attachments, () => {
         const group = node("section", "row group");
         const cards = node("div", "cards");

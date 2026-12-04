@@ -149,37 +149,156 @@ export function thumbnail(sample) {
   return url;
 }
 
-export async function openPreview(target, { model, sample }) {
+function loadModel(model) {
+  const modelUrl = new URL(model, location.href);
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier(resource => {
+    const resolved = new URL(resource, modelUrl);
+    if (resolved.origin !== modelUrl.origin && !["blob:", "data:"].includes(resolved.protocol)) {
+      throw new Error("模型引用了其他站点的资源");
+    }
+    return resolved.href;
+  });
+  return new GLTFLoader(manager).loadAsync(modelUrl.href).then(result => result.scene);
+}
+
+function indexMeshes(root) {
+  const byId = new Map();
+  root.updateMatrixWorld(true);
+  function visit(object, inherited) {
+    if (!object.visible) return;
+    const id = typeof object.userData.scene_node_id === "string" ? object.userData.scene_node_id : inherited;
+    if (id && object.isMesh) {
+      if (!byId.has(id)) byId.set(id, []);
+      byId.get(id).push(object);
+    }
+    for (const child of object.children) visit(child, id);
+  }
+  visit(root);
+  return byId;
+}
+
+function isolatedMeshes(meshes) {
+  const group = new THREE.Group();
+  for (const mesh of meshes ?? []) {
+    const copy = mesh.clone(false);
+    copy.matrix.copy(mesh.matrixWorld);
+    copy.matrixAutoUpdate = false;
+    group.add(copy);
+  }
+  return group;
+}
+
+function modelScene() {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color("#e8e3ef");
+  scene.add(new THREE.HemisphereLight("#ffffff", "#9688a2", 2.5));
+  const key = new THREE.DirectionalLight("#ffffff", 2.3);
+  key.position.set(3, 5, 4);
+  scene.add(key);
+  return scene;
+}
+
+function modelCamera(bounds, aspect) {
+  const { center, radius } = bounds.getBoundingSphere(new THREE.Sphere());
+  const extent = radius || 1;
+  const angle = THREE.MathUtils.degToRad(20);
+  const distance = 1.1 * extent / Math.sin(Math.min(angle, Math.atan(aspect * Math.tan(angle))));
+  const camera = new THREE.PerspectiveCamera(40, aspect, Math.max(extent * 0.01, distance - extent * 1.5), distance + extent * 3);
+  camera.position.copy(center).addScaledVector(new THREE.Vector3(1, .66, 1.3).normalize(), distance);
+  camera.lookAt(center);
+  return { camera, center };
+}
+
+function thumbnailCamera(bounds, aspect) {
+  const center = bounds.getCenter(new THREE.Vector3());
+  const diameter = bounds.getSize(new THREE.Vector3()).length();
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, diameter * .1, diameter * 5);
+  camera.position.copy(center).addScaledVector(new THREE.Vector3(1, .66, 1.3).normalize(), diameter * 2);
+  camera.lookAt(center);
+  camera.updateMatrixWorld();
+  const corner = new THREE.Vector3();
+  let halfWidth = 0, halfHeight = 0;
+  for (const x of [bounds.min.x, bounds.max.x]) {
+    for (const y of [bounds.min.y, bounds.max.y]) {
+      for (const z of [bounds.min.z, bounds.max.z]) {
+        corner.set(x, y, z).applyMatrix4(camera.matrixWorldInverse);
+        halfWidth = Math.max(halfWidth, Math.abs(corner.x));
+        halfHeight = Math.max(halfHeight, Math.abs(corner.y));
+      }
+    }
+  }
+  camera.top = 1.16 * Math.max(halfHeight, halfWidth / aspect);
+  camera.bottom = -camera.top;
+  camera.right = camera.top * aspect;
+  camera.left = -camera.right;
+  camera.updateProjectionMatrix();
+  return camera;
+}
+
+const modelThumbnailBatches = new Map();
+export function objectThumbnails(model, ids) {
+  const key = JSON.stringify([model, [...ids].sort()]);
+  if (!modelThumbnailBatches.has(key)) {
+    // Cache the current structural previews and release each source GLB after its batch.
+    if (modelThumbnailBatches.size >= 4) modelThumbnailBatches.delete(modelThumbnailBatches.keys().next().value);
+    const batch = loadModel(model).then(async root => {
+      const output = new Map();
+      const clay = new THREE.MeshStandardMaterial({ color: 0x746f85, roughness: .87, side: THREE.DoubleSide });
+      try {
+        const meshes = indexMeshes(root);
+        const scene = modelScene();
+        scene.overrideMaterial = clay;
+        thumbnailRenderer ??= renderer();
+        for (const [index, id] of ids.entries()) {
+          if (!meshes.has(id)) continue;
+          if (index && index % 4 === 0) await new Promise(resolve => requestAnimationFrame(resolve));
+          const group = isolatedMeshes(meshes.get(id));
+          const bounds = new THREE.Box3().setFromObject(group);
+          if (bounds.isEmpty()) continue;
+          // The cards use a wide crop, so frame the mesh for the same ratio.
+          thumbnailRenderer.setSize(440, 200);
+          const { camera } = modelCamera(bounds, 440 / 200);
+          scene.add(group);
+          thumbnailRenderer.render(scene, camera);
+          scene.remove(group);
+          output.set(id, thumbnailRenderer.domElement.toDataURL("image/webp", .85));
+        }
+        return output;
+      } finally {
+        clay.dispose();
+        release(root);
+      }
+    }).catch(cause => {
+      modelThumbnailBatches.delete(key);
+      throw cause;
+    });
+    modelThumbnailBatches.set(key, batch);
+  }
+  return modelThumbnailBatches.get(key);
+}
+
+export async function openPreview(target, { model, sample, nodeId }) {
   let scene;
   let camera;
+  let center;
+  let root;
   const width = Math.max(target.clientWidth, 300), height = Math.min(420, width * .62);
   if (model) {
-    const modelUrl = new URL(model, location.href);
-    const manager = new THREE.LoadingManager();
-    manager.setURLModifier(resource => {
-      const resolved = new URL(resource, modelUrl);
-      if (resolved.origin !== modelUrl.origin && !["blob:", "data:"].includes(resolved.protocol)) {
-        throw new Error("模型引用了其他站点的资源");
-      }
-      return resolved.href;
-    });
-    const result = await new GLTFLoader(manager).loadAsync(modelUrl.href);
-    scene = new THREE.Scene();
-    scene.background = new THREE.Color("#e8e3ef");
-    scene.add(result.scene, new THREE.HemisphereLight("#ffffff", "#9688a2", 2.5));
-    const key = new THREE.DirectionalLight("#ffffff", 2.3);
-    key.position.set(3, 5, 4);
-    scene.add(key);
-    const bounds = new THREE.Box3().setFromObject(result.scene);
-    const size = bounds.getSize(new THREE.Vector3());
-    const center = bounds.getCenter(new THREE.Vector3());
-    const dimension = Math.max(size.x, size.y, size.z) || 1;
-    result.scene.position.sub(center);
-    camera = new THREE.PerspectiveCamera(40, width / height, dimension / 1000, dimension * 25);
-    camera.position.set(dimension * 1.5, dimension * 1.1, dimension * 1.75);
+    root = await loadModel(model);
+    const objects = nodeId ? isolatedMeshes(indexMeshes(root).get(nodeId)) : root;
+    const bounds = new THREE.Box3().setFromObject(objects);
+    if (bounds.isEmpty()) {
+      release(root);
+      throw new Error("没有可预览的网格");
+    }
+    scene = modelScene();
+    scene.add(objects);
+    ({ camera, center } = modelCamera(bounds, width / height));
   } else {
     scene = stageScene(sample);
     camera = sampleCamera(sample, width / height);
+    center = new THREE.Vector3(0, .7, 0);
   }
   const display = renderer();
   display.setPixelRatio(Math.min(devicePixelRatio, 1.75));
@@ -187,14 +306,14 @@ export async function openPreview(target, { model, sample }) {
   display.domElement.setAttribute("aria-label", "可旋转的 3D 场景");
   target.replaceChildren(display.domElement);
   const controls = new OrbitControls(camera, display.domElement);
-  if (sample) controls.target.set(0, .7, 0);
+  controls.target.copy(center);
   const draw = () => display.render(scene, camera);
   controls.addEventListener("change", draw);
   controls.update();
   draw();
   return () => {
     controls.dispose();
-    release(scene);
+    release(root ?? scene);
     display.dispose();
     display.forceContextLoss();
     display.domElement.remove();

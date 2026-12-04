@@ -3,6 +3,37 @@ import { createRequire } from "node:module";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 
+function twoObjectGlb() {
+  const positions = Buffer.from(new Float32Array([
+    -1, 0, -1, 1, 0, -1, 0, 1, 0,
+    -1, 0, 0, 1, 0, 0, 1, 2, 0, -1, 0, 0, 1, 2, 0, -1, 2, 0,
+  ]).buffer);
+  const document = JSON.stringify({
+    asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: [0, 2] }],
+    nodes: [
+      { extras: { scene_node_id: "chair" }, children: [1], translation: [2, 0, 0] },
+      { mesh: 0 }, { mesh: 1, extras: { scene_node_id: "screen" } },
+    ],
+    meshes: [0, 1].map(POSITION => ({ primitives: [{ attributes: { POSITION } }] })),
+    buffers: [{ byteLength: positions.length }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }, { buffer: 0, byteOffset: 36, byteLength: 72 }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [-1, 0, -1], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5126, count: 6, type: "VEC3", min: [-1, 0, 0], max: [1, 2, 0] },
+    ],
+  });
+  const jsonChunk = Buffer.from(document.padEnd(Math.ceil(document.length / 4) * 4));
+  const header = Buffer.alloc(20), binary = Buffer.alloc(8);
+  header.write("glTF");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(28 + jsonChunk.length + positions.length, 8);
+  header.writeUInt32LE(jsonChunk.length, 12);
+  header.write("JSON", 16);
+  binary.writeUInt32LE(positions.length, 0);
+  binary.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([header, jsonChunk, binary, positions]);
+}
+
 const plugin = resolve(process.env.UNIBLENDER_ROOT || "../CodexBlenderPlugin");
 const { chromium } = createRequire(resolve(plugin, "package.json"))("playwright");
 const browser = await chromium.launch({ args: ["--enable-unsafe-swiftshader"] });
@@ -62,8 +93,33 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForFunction(() => document.querySelector(".composer").getBoundingClientRect().right < window.innerWidth);
   await page.screenshot({ path: `${qa}/mobile.png`, animations: "disabled" });
+  const live = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
+  live.on("pageerror", error => errors.push(error.message));
+  await live.addInitScript(() => sessionStorage.setItem("unistudio-run", "thumbnail-test"));
+  await live.route("**/api/runs/thumbnail-test", route => route.fulfill({ json: {
+    id: "thumbnail-test", prompt: "对象缩略图", assets: [], status: "idle", busy: false, phase: "composition",
+    stages: {
+      geometry: { phase: "geometry", iteration: 1, revisionId: null, objects: [
+        { id: "chair", label: "网背椅", status: "built" },
+        { id: "screen", label: "显示器", status: "built" },
+        { id: "planned", label: "待建资产", status: "planned" },
+      ] },
+      composition: { phase: "composition", iteration: 2, revisionId: null, glb: "/thumbnail-test.glb" },
+    },
+  } }));
+  let glbRequests = 0;
+  await live.route("**/thumbnail-test.glb", route => {
+    glbRequests++;
+    return route.fulfill({ contentType: "model/gltf-binary", body: twoObjectGlb() });
+  });
+  await live.goto(`http://127.0.0.1:${process.env.STUDIO_PORT || 4370}/`);
+  await live.waitForFunction(() => document.querySelectorAll("[data-row=geometry] .tile img").length === 2, null, { timeout: 12000 });
+  const thumbnails = await live.locator("[data-row=geometry] .tile img").evaluateAll(images => images.map(img => ({ label: img.alt, src: img.src })));
+  assert.deepEqual(thumbnails.map(image => image.label), ["网背椅", "显示器"]);
+  assert.notEqual(thumbnails[0].src, thumbnails[1].src);
+  assert.equal(glbRequests, 1);
   assert.deepEqual(errors, []);
-  console.log("横向画布、资产分支、阶段轮数、独立修订轮数、白模预览和移动端均通过");
+  console.log("横向画布、资产分支、阶段轮数、独立修订轮数、对象缩略图、白模预览和移动端均通过");
 } finally {
   await browser.close();
 }

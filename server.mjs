@@ -231,7 +231,8 @@ async function start(run) {
       "以下是用户的原始场景描述，调用 scene_create 时复制该描述的原文。",
       "请按照工作区 AGENTS.md 执行。若是场景任务，先新建场景。若附件包含参考图，按上传顺序把它们传入 scene_create.references，附件序号使用 uploadPosition。",
       "Studio 会把 provided_glb 放到新建场景的 inputs 子目录下。需要用于场景时将用户提供的模型作为 existing 资产规划，并通过 scene_edit 导入，绑定稳定的 scene_node_id。保留原材质及实际比例。",
-      "现场完成后进行导出。构图或其他审阅需要用户决定时，请准备当前阶段所需证据并暂停。",
+      "几何阶段完成对象映射后，在推进到构图前调用 scene_preview 并等待白模 GLB 就绪。Studio 使用其中的 scene_node_id 渲染每个对象的缩略图。仍按技能提交几何审阅。",
+      "场景完成后进行导出。构图或其他审阅需要用户决定时，请准备当前阶段所需证据并暂停。",
       `附件数据\n${JSON.stringify(attachments)}`, `用户原文\n${run.prompt}`,
     ].join("\n\n");
     await turn(run, context);
