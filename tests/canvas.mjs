@@ -156,10 +156,36 @@ try {
   Object.assign(run, { phase: "final", stages: { ...run.stages,
     final: { phase: "final", iteration: 6, purpose: "delivery", status: "completed", files: [] },
   } });
-  await progress.locator("[data-row=final] .phase-state").getByText("待导出", { exact: true }).waitFor();
+  const delivery = progress.locator("[data-row=final]");
+  await delivery.getByText("待导出", { exact: true }).waitFor();
+  await flow.waitFor({ state: "hidden" });
+
+  Object.assign(run, { connected: false, status: "recovered", sceneId: "scene_fixture" });
+  const final = run.stages.final;
+  final.exportIssue = "disk_full";
+  final.revisionId = null;
+  final.files = [{ name: "best.blend", url: "/fixture.blend" }];
+  await delivery.getByText("上次导出时磁盘空间不足", { exact: false }).waitFor();
+  await delivery.getByRole("link", { name: "下载 BLEND", exact: true }).waitFor();
+  let exportInput;
+  await progress.route("**/api/runs/workflow-test/action", route => {
+    exportInput = route.request().postDataJSON();
+    Object.assign(final, { job: "running", jobKind: "export", exportIssue: undefined });
+    return route.fulfill({ json: run });
+  });
+  await delivery.getByRole("button", { name: "继续导出" }).click();
+  await delivery.getByText("Blender 正在导出", { exact: true }).waitFor();
+  assert.deepEqual(exportInput, { action: "export", iteration: 6, revisionId: null });
+  await flow.waitFor({ state: "visible" });
+  assert.equal(await delivery.getByRole("button", { name: "正在导出" }).isDisabled(), true);
+
+  final.job = "done";
+  final.files.push({ name: "final.glb", url: "/fixture.glb" });
+  await delivery.getByRole("link", { name: "下载 GLB", exact: true }).waitFor();
+  await delivery.getByText("已交付", { exact: true }).waitFor();
   await flow.waitFor({ state: "hidden" });
   assert.deepEqual(errors, []);
-  console.log("横向画布、资产分支、阶段轮数、独立修订轮数、对象缩略图、白模预览、运行态动效和移动端均通过");
+  console.log("横向画布、资产分支、阶段轮数、独立修订轮数、对象缩略图、白模预览、运行态动效、导出恢复和移动端均通过");
 } finally {
   await browser.close();
 }

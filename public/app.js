@@ -35,6 +35,9 @@ let inspectionVersion = 0;
 let closePreview;
 let demoModule;
 let flowFrame;
+let startingExport = false;
+let exportMessage = "";
+const runKey = "unistudio-run";
 
 function node(tag, className, text) {
   const element = document.createElement(tag);
@@ -388,9 +391,19 @@ function assetRow() {
   return group;
 }
 
+function hasGlb(stage) {
+  return stage?.files?.some(file => file.name === "final.glb") || Boolean(example && stage?.purpose === "delivery");
+}
+function exporting(stage) {
+  return startingExport || state?.exportStarting || (stage?.jobKind === "export" && ["queued", "running"].includes(stage.job));
+}
+
 function workflowActivity(stage = state?.stages[state.phase]) {
   if (!state) return undefined;
-  if (state.error || stage?.job === "failed") return { kind: "failed", text: stage?.job === "failed" ? "场景操作失败" : "连接异常" };
+  if (state.error) return { kind: "failed", text: "连接异常" };
+  if (exporting(stage)) return { kind: "working", text: "Blender 正在导出" };
+  if (stage?.exportIssue && !hasGlb(stage)) return { kind: "failed", text: "导出未完成" };
+  if (stage?.job === "failed") return { kind: "failed", text: "场景操作失败" };
   if (state.permissions?.length) return { kind: "waiting", text: "等待你授权" };
   if (stage?.job === "running") return { kind: "working", text: "Blender 正在生成" };
   if (stage?.job === "queued") return { kind: "working", text: "Blender 任务排队中" };
@@ -403,7 +416,7 @@ function workflowActivity(stage = state?.stages[state.phase]) {
     return { kind: "working", text };
   }
   if (stage?.purpose === "delivery") {
-    return stage.files?.length || example ? { kind: "done", text: "已交付" } : { kind: "waiting", text: "待导出" };
+    return hasGlb(stage) ? { kind: "done", text: "已交付" } : { kind: "waiting", text: "待导出" };
   }
   return { kind: "waiting", text: state.connected ? "等待你的回复" : "等待继续" };
 }
@@ -423,7 +436,7 @@ function agentRow() {
   name.append(node("h2", "", "Agent"));
   const phase = stages[state.phase] || "准备";
   const currentStage = state.stages[state.phase];
-  const finished = currentStage?.purpose === "delivery" && (currentStage.files?.length || example);
+  const finished = currentStage?.purpose === "delivery" && hasGlb(currentStage);
   let message = "正在理解任务";
   if (!example && !state.busy && !state.phase) message = "可以回复 Agent";
   if (state.phase) message = `当前阶段 · ${phase}`;
@@ -456,9 +469,9 @@ function agentRow() {
     }
   } else if (state.busy && !example && state.status === "running") {
     actions.append(button("停止 Agent", () => void act({ action: "cancel" })));
-  } else if (state.error && !state.connected && !state.busy) {
+  } else if (state.error && !state.sceneId && !state.connected && !state.busy) {
     actions.append(button("重新连接", () => void act({ action: "start" })));
-  } else if (!example && state.connected && !finished && !state.busy) {
+  } else if (!example && state.connected && !finished && !state.busy && !exporting(currentStage)) {
     const reply = node("input");
     reply.placeholder = "回复 Agent";
     reply.setAttribute("aria-label", "回复 Agent");
@@ -581,7 +594,13 @@ function stageRow(stage, activity) {
       image: stage.render, model: stage.glb, sample: stage.sample, views: stage.views, files: stage.files });
     card.append(preview);
   }
-  if (stage.error) card.append(node("p", "inline-message", "场景操作失败，等待 Agent 检查。"));
+  if (phase === state.phase && stage.purpose === "delivery" && !hasGlb(stage) && !exporting(stage)) {
+    const issue = exportMessage || (stage.exportIssue === "disk_full" ? "上次导出时磁盘空间不足。释放空间后可继续导出。" :
+      stage.exportIssue === "failed" ? "上次导出未完成，可以从已审阅的版本继续。" : "");
+    if (issue) card.append(node("p", "inline-message", issue));
+  } else if (stage.error && stage.purpose !== "delivery") {
+    card.append(node("p", "inline-message", "场景操作失败，等待 Agent 检查。"));
+  }
   const actions = node("div", "action-line");
   if (stage.ready && state.phase === phase) {
     if (stage.decision?.issues?.length) {
@@ -597,9 +616,11 @@ function stageRow(stage, activity) {
       card.append(summary);
     }
     const confirm = button(stage.decision ? "接受差异并继续" : "确认构图", () => void review(stage, true), "primary");
-    confirm.disabled = state.busy;
+    const reviewLocked = state.status === "recovered" && !state.connected;
+    confirm.disabled = state.busy || reviewLocked;
     const modify = button("要求修改", () => showFeedback(actions, stage));
-    modify.disabled = state.busy;
+    modify.disabled = confirm.disabled;
+    if (reviewLocked) card.append(node("p", "inline-message", "审阅需要连接 Agent"));
     if (example && stage.proposedRevision) {
       const { budget } = stage.proposedRevision;
       card.append(node("p", "inline-message", `示例修订范围为木屋主体，共 ${budget} 轮。`));
@@ -623,6 +644,11 @@ function stageRow(stage, activity) {
       link.download = file.name;
       actions.append(link);
     });
+  }
+  if (!example && stage.purpose === "delivery" && phase === state.phase && !hasGlb(stage)) {
+    const resume = button(exporting(stage) ? "正在导出" : "继续导出", () => void retryExport(stage), "primary");
+    resume.disabled = Boolean(state.busy || startingExport || exporting(stage) || ["queued", "running"].includes(stage.job));
+    actions.append(resume);
   }
   card.append(actions);
   group.append(ports(card));
@@ -695,7 +721,7 @@ function render() {
     const { phase, status, connected, busy, error, activity, text, permissions, stageBudgets } = state;
     const active = state.stages[phase];
     const budgetsOpen = rows.querySelector(".agent-budgets")?.open;
-    const agent = syncRow("agent", { phase, status, connected, busy, error, activity, text, permissions, active, stageBudgets }, agentRow);
+    const agent = syncRow("agent", { phase, status, connected, busy, error, activity, text, permissions, active, stageBudgets, progress }, agentRow);
     if (budgetsOpen && agent.querySelector(".agent-budgets")) agent.querySelector(".agent-budgets").open = true;
     layout.push(agent);
     for (const stage of Object.values(state.stages)) {
@@ -705,7 +731,8 @@ function render() {
           composition.revisionId === stage.revisionId ? composition : undefined));
       const active = state.phase === stage.phase;
       const activity = active ? progress : undefined;
-      layout.push(syncRow(stage.phase, { stage, previewUrl: preview?.glb, activity, busy: stage.ready && state.busy },
+      layout.push(syncRow(stage.phase, { stage, previewUrl: preview?.glb, activity, busy: active && state.busy,
+        exportMessage: active && exportMessage, exporting: active && exporting(stage) },
         () => stage.phase === "geometry" ? geometryRow(stage, preview, activity) : stageRow(stage, activity)));
       if (stage.attachments?.length) layout.push(syncRow(`${stage.phase}-assets`, stage.attachments, () => {
         const group = node("section", "row group");
@@ -725,7 +752,7 @@ function render() {
   $("file-count").textContent = assets.length ? `${assets.length}/4` : "";
   $("demo").hidden = Boolean(state);
   $("new").hidden = !state;
-  $("new").disabled = Boolean(state?.busy && !example);
+  $("new").disabled = Boolean(state && !example && (state.busy || exporting(state.stages[state.phase])));
   $("follow").hidden = !state;
   $("project-name").textContent = example ? "高山木屋" : state ? state.prompt.trim().split("\n")[0] : "未命名场景";
   const connection = $("connection");
@@ -776,13 +803,14 @@ prompt.addEventListener("keydown", event => {
 async function api(path, request) {
   const response = await fetch(path, request);
   const value = await response.json();
-  if (!response.ok) throw new Error(value.error || "请求失败");
+  if (!response.ok) throw Object.assign(new Error(value.error || "请求失败"), { status: response.status });
   return value;
 }
 function post(body) {
   return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 function accept(snapshot) {
+  if (snapshot.sceneId && (state?.id !== snapshot.id || !state?.sceneId)) localStorage.setItem(runKey, snapshot.id);
   state = snapshot;
   if (snapshot.assets.every(asset => asset.uploaded)) {
     for (const asset of assets) if (asset.url?.startsWith("blob:")) URL.revokeObjectURL(asset.url);
@@ -814,6 +842,25 @@ async function act(input) {
     window.alert(cause.message);
   }
 }
+async function retryExport(stage) {
+  if (startingExport) return;
+  const id = state.id;
+  startingExport = true;
+  exportMessage = "";
+  render();
+  try {
+    const snapshot = await api(`/api/runs/${id}/action`, post({
+      action: "export", iteration: stage.iteration, revisionId: stage.revisionId ?? null,
+    }));
+    if (state?.id === id) accept(snapshot);
+  } catch (cause) {
+    if (state?.id === id) exportMessage = cause.message;
+  } finally {
+    startingExport = false;
+    render();
+  }
+}
+
 async function review(stage, approved, feedback, additionalBudget) {
   if (example) {
     if (!approved) {
@@ -842,7 +889,7 @@ composer.addEventListener("submit", async event => {
     }));
     await Promise.all(assets.map((asset, index) => api(`/api/runs/${draft.id}/files/${index}`, { method: "PUT", body: asset.file })));
     accept(await api(`/api/runs/${draft.id}/action`, post({ action: "start" })));
-    sessionStorage.setItem("unistudio-run", state.id);
+    sessionStorage.setItem(runKey, state.id);
     initial = false;
     void poll(state.id);
     requestAnimationFrame(() => locate(rows.querySelector("[data-row=agent]")));
@@ -874,10 +921,15 @@ function demoAdvance(phase) {
   const next = { geometry: "composition", materials_base: "lighting_base", lighting_base: "appearance", appearance: "final" }[phase];
   if (next) demoTimer = setTimeout(() => demoAdvance(next), 1600);
 }
-function reset() {
+function reset(forget = true) {
   clearTimeout(pollTimer);
   clearTimeout(demoTimer);
-  sessionStorage.removeItem("unistudio-run");
+  if (forget) {
+    if (localStorage.getItem(runKey) === state?.id) localStorage.removeItem(runKey);
+    sessionStorage.removeItem(runKey);
+  }
+  startingExport = false;
+  exportMessage = "";
   for (const asset of assets) if (asset.url?.startsWith("blob:")) URL.revokeObjectURL(asset.url);
   example = false;
   assets = [];
@@ -890,7 +942,7 @@ function reset() {
   requestAnimationFrame(() => frame());
 }
 function demo() {
-  reset();
+  reset(false);
   example = true;
   initial = false;
   assets = demoAssets;
@@ -903,11 +955,11 @@ function demo() {
   requestAnimationFrame(() => frame(true));
   demoTimer = setTimeout(() => demoAdvance("geometry"), 850);
 }
-$("new").onclick = reset;
+$("new").onclick = () => reset();
 $("demo").onclick = demo;
 
 render();
-const prior = sessionStorage.getItem("unistudio-run");
+const prior = new URLSearchParams(location.search).get("run") || sessionStorage.getItem(runKey) || localStorage.getItem(runKey);
 if (new URLSearchParams(location.search).has("example")) demo();
 else if (prior) {
   void api(`/api/runs/${prior}`).then(snapshot => {
@@ -916,6 +968,10 @@ else if (prior) {
     accept(snapshot);
     requestAnimationFrame(() => frame(true));
     void poll(prior);
-  }).catch(() => sessionStorage.removeItem("unistudio-run"));
+  }).catch(cause => {
+    if (cause.status !== 404) return;
+    if (sessionStorage.getItem(runKey) === prior) sessionStorage.removeItem(runKey);
+    if (localStorage.getItem(runKey) === prior) localStorage.removeItem(runKey);
+  });
 }
 requestAnimationFrame(() => { if (initial) frame(); });

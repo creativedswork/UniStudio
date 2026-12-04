@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, createReadStream } from "node:fs";
 import { createServer } from "node:http";
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { join, extname, resolve, sep } from "node:path";
@@ -21,6 +21,7 @@ const hostnames = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
 const stages = new Set(["geometry", "composition", "materials", "lighting", "materials_base", "lighting_base", "appearance", "final"]);
 const formats = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".glb": "model/gltf-binary" };
 const runs = new Map();
+const runIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 let managed;
 let rpcID = 0;
 
@@ -121,7 +122,7 @@ class ACP {
 function runState(run) {
   return {
     id: run.id, prompt: run.prompt, status: run.status, connected: Boolean(run.sessionId), busy: run.busy, text: run.text, activity: run.activity,
-    error: run.error, sceneId: run.sceneId, phase: run.phase, sceneStatus: run.sceneStatus, stages: run.stages, stageBudgets: run.stageBudgets,
+    error: run.error, sceneId: run.sceneId, exportStarting: Boolean(run.exportStarting), phase: run.phase, sceneStatus: run.sceneStatus, stages: run.stages, stageBudgets: run.stageBudgets,
     assets: run.assets.map(({ name, size, extension, uploaded }, index) => ({
       name, size, extension, uploaded, url: `/api/runs/${run.id}/files/${index}`,
     })),
@@ -248,6 +249,44 @@ async function start(run) {
   }
 }
 
+async function saveRun(run) {
+  if (!run.sceneId) return;
+  const { prompt, assets, sceneId, phase, sceneStatus, stages, stageBudgets, exportIssue } = run;
+  const value = JSON.stringify({ version: 1, prompt, assets, sceneId, phase, sceneStatus, stages, stageBudgets, exportIssue });
+  if (value === run.saved) return;
+  const file = join(run.directory, "studio.json");
+  run.saving = (run.saving ?? Promise.resolve()).then(async () => {
+    if (value === run.saved) return;
+    await writeFile(file + ".tmp", value, { mode: 0o600 });
+    await rename(file + ".tmp", file);
+    run.saved = value;
+  }).catch(cause => console.error("Studio save:", cause.code || cause.message));
+  await run.saving;
+}
+
+async function loadRun(id) {
+  if (runs.has(id)) return runs.get(id);
+  if (!runIdPattern.test(id)) return undefined;
+  const directory = join(runsRoot, "projects", id);
+  let raw;
+  try { raw = await readFile(join(directory, "studio.json"), "utf8"); }
+  catch (cause) {
+    if (cause.code !== "ENOENT") throw cause;
+    return undefined;
+  }
+  const record = JSON.parse(raw);
+  if (record.version !== 1 || !/^scene_[a-f0-9-]+$/.test(record.sceneId)) return undefined;
+  if (runs.has(id)) return runs.get(id);
+  const run = { ...record, id, directory, saved: raw, status: "recovered", busy: false, text: "",
+    activity: "", error: "", permissions: new Map(), previews: new Map() };
+  runs.set(id, run);
+  return run;
+}
+
+const jobActive = job => ["queued", "running"].includes(job?.status);
+const isDiskFull = message => /ENOSPC|no space left|disk full/i.test(message || "");
+const hasDeliveryGlb = files => files?.some(file => file.name === "final.glb");
+
 async function archive(run, state, name, source) {
   if (!source) return undefined;
   const url = new URL(source);
@@ -257,6 +296,7 @@ async function archive(run, state, name, source) {
   if (!run.previews.has(key)) {
     const file = join(run.directory, key);
     run.previews.set(key, (async () => {
+      if ((await stat(file).catch(() => undefined))?.isFile()) return `/api/runs/${run.id}/previews/${key}`;
       const response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
       if (!response.ok || !response.body) throw new Error(`Preview returned ${response.status}`);
       await pipeline(Readable.fromWeb(response.body), createWriteStream(file + ".tmp"));
@@ -299,6 +339,12 @@ async function projectScene(run, snapshot) {
   const modification = decision?.scopedRevisionRequired || (state.phase === "composition" && !decision)
     ? "scoped" : decision?.remainingRounds === 0 ? "grant" : "continue";
   const artifacts = snapshot.artifacts ?? [];
+  if (state.presentation.purpose === "delivery") {
+    if (hasDeliveryGlb(artifacts) || snapshot.job?.kind === "export" && jobActive(snapshot.job)) run.exportIssue = undefined;
+    else if (snapshot.job?.kind === "export" && snapshot.job.status === "failed") {
+      run.exportIssue = isDiskFull(snapshot.job.error) ? "disk_full" : "failed";
+    }
+  }
   const names = new Set(snapshot.reviewViews ?? []);
   const current = {
     phase: state.phase, status: state.status, iteration: state.presentation.iteration, modification,
@@ -312,11 +358,11 @@ async function projectScene(run, snapshot) {
       return [{ ...artifact, label: candidate?.label || "外观候选" }];
     }),
     glb: artifacts.find(artifact => artifact.name === "final.glb")?.url,
-    files: state.presentation.purpose === "delivery" && artifacts.some(artifact => artifact.name === "final.glb")
-      ? artifacts.filter(artifact => /[.](glb|blend)$/.test(artifact.name)) : [],
+    files: state.presentation.purpose === "delivery" ? artifacts.filter(artifact => /[.](glb|blend)$/.test(artifact.name)) : [],
+    exportIssue: state.presentation.purpose === "delivery" ? run.exportIssue : undefined,
     decision: state.pendingDecision,
     ready: state.status === "awaiting_review" && (state.phase !== "composition" || names.size === 5),
-    job: snapshot.job?.status, error: snapshot.job?.status === "failed" ? snapshot.job.error : undefined,
+    job: snapshot.job?.status, jobKind: snapshot.job?.kind, error: snapshot.job?.status === "failed" ? snapshot.job.error : undefined,
     objects: state.phase === "geometry" ? (snapshot.plan?.graph ?? [])
       .filter(node => node.kind !== "group" && (!node.parentId || node.kind === "object")).map(node => ({
         id: node.id, label: node.label, status: node.status || "planned", description: node.description,
@@ -333,9 +379,11 @@ async function projectScene(run, snapshot) {
     current.glb && state.presentation.mode === "structural" ? archive(run, state, "preview.glb", current.glb) : current.glb,
     Promise.all(current.attachments.map(async asset => ({ ...asset, url: await archive(run, state, asset.name, asset.url) || asset.url }))),
   ]);
-  if (run.stages[state.phase] === current) Object.assign(current, { render: render || current.render, views, glb: glb || current.glb,
-    attachments: attachments.length ? attachments : previous?.attachments || [] });
-
+  if (run.stages[state.phase] === current) {
+    Object.assign(current, { render: render || current.render, views, glb: glb || current.glb,
+      attachments: attachments.length ? attachments : previous?.attachments || [] });
+    await saveRun(run);
+  }
 }
 
 async function mcpCall(name, args) {
@@ -379,13 +427,46 @@ async function proxyMcp(request, response, run) {
       await Promise.all(models.map(index => copyFile(assetPath(run, index), join(inputDir, `upload-${index + 1}.glb`))));
     }
     run.sceneId = snapshot.id;
+    await saveRun(run);
   }
   await projectScene(run, snapshot);
   json(response, reply);
 }
 
+async function resumeExport(run, input) {
+  if (run.exportStarting) return;
+  if (run.busy || !run.sceneId) throw error("当前工作区还不能导出，请等待场景完成", 409);
+  run.exportStarting = true;
+  try {
+    await ensureService();
+    const snapshot = await mcpCall("scene_get", { sceneId: run.sceneId, images: "none" });
+    const presentation = snapshot.workflowState?.presentation;
+    await projectScene(run, snapshot);
+    if (presentation?.purpose !== "delivery" || presentation.source !== "best" ||
+        presentation.iteration !== input.iteration || (presentation.revisionId ?? null) !== input.revisionId) {
+      throw error("交付版本已变更，请查看当前交付卡后再试", 409);
+    }
+    if (hasDeliveryGlb(snapshot.artifacts)) return;
+    if (jobActive(snapshot.job)) {
+      if (snapshot.job.kind === "export") return;
+      throw error("Blender 正在处理其他操作，请稍后继续导出", 409);
+    }
+    const started = await mcpCall("scene_export", { sceneId: run.sceneId });
+    await projectScene(run, started);
+  } catch (cause) {
+    if (!isDiskFull(cause.message)) throw cause;
+    run.exportIssue = "disk_full";
+    if (run.stages[run.phase]?.purpose === "delivery") run.stages[run.phase].exportIssue = run.exportIssue;
+    await saveRun(run);
+  } finally {
+    run.exportStarting = false;
+  }
+}
+
 async function action(run, input) {
+  if (input.action === "export") return resumeExport(run, input);
   if (input.action === "start") {
+    if (run.sceneId) throw error("当前工作区已有场景", 409);
     if (run.busy || run.sessionId || run.assets.some(asset => !asset.uploaded)) throw error("上传完成后才能启动 Agent", 409);
     void start(run);
     return;
@@ -403,7 +484,10 @@ async function action(run, input) {
     run.permissions.clear();
     return;
   }
-  if (run.busy || !run.sessionId) throw error("当前 Agent 正忙或未连接", 409);
+  if (run.busy || run.exportStarting || !run.sessionId ||
+      (run.stages[run.phase]?.jobKind === "export" && ["queued", "running"].includes(run.stages[run.phase].job))) {
+    throw error("当前 Agent 正忙或未连接", 409);
+  }
   if (input.action === "message") {
     const text = z.string().trim().min(1).max(4000).parse(input.text);
     void turn(run, text);
@@ -476,14 +560,15 @@ const server = createServer(async (request, response) => {
     }
     const preview = /^\/api\/runs\/([a-f0-9-]+)\/previews\/([a-f0-9]{64}[.](?:png|glb))$/.exec(pathname);
     if (preview && request.method === "GET") {
-      const run = runs.get(preview[1]);
-      if (!run || !await run.previews.get(preview[2])) throw error("预览不存在", 404);
+      const run = await loadRun(preview[1]);
+      const file = run && join(run.directory, preview[2]);
+      if (!file || !(await stat(file).catch(() => undefined))?.isFile()) throw error("预览不存在", 404);
       response.writeHead(200, { "Content-Type": preview[2].endsWith(".png") ? "image/png" : "model/gltf-binary" });
-      return createReadStream(join(run.directory, preview[2])).on("error", () => response.destroy()).pipe(response);
+      return createReadStream(file).on("error", () => response.destroy()).pipe(response);
     }
     const api = /^\/api\/runs\/([a-f0-9-]+)(?:\/(action|files)(?:\/(\d))?)?$/.exec(pathname);
     if (api) {
-      const run = runs.get(api[1]);
+      const run = await loadRun(api[1]);
       if (!run) throw error("工作区会话不存在", 404);
       if (api[2] === "action" && request.method === "POST") {
         await action(run, await readJson(request));
