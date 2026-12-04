@@ -1,0 +1,4 @@
+node_modules/
+.canova/
+.env
+.DS_Store
