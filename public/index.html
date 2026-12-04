@@ -26,8 +26,10 @@
 
   <main id="canvas" aria-label="场景工作流画布">
     <span class="canvas-label"><i aria-hidden="true"></i> 工作流画布</span>
+    <p id="workflow-status" class="sr-only" role="status" aria-atomic="true"></p>
     <div id="world">
       <canvas id="edges" aria-hidden="true"></canvas>
+      <canvas id="flow" aria-hidden="true" hidden></canvas>
       <div id="graph">
         <form id="composer" class="node composer">
           <div class="composer-head">

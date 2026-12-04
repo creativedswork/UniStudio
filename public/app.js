@@ -4,6 +4,8 @@ const graph = $("graph");
 const composer = $("composer");
 const prompt = $("prompt");
 const edges = $("edges");
+const flow = $("flow");
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const rows = $("rows");
 const savedRows = new Map();
 const stages = {
@@ -32,6 +34,7 @@ let demoTimer;
 let inspectionVersion = 0;
 let closePreview;
 let demoModule;
+let flowFrame;
 
 function node(tag, className, text) {
   const element = document.createElement(tag);
@@ -132,7 +135,36 @@ function locate(element) {
   updateView();
 }
 
+function animateFlow(path, points, dpr) {
+  const margin = 4;
+  const left = Math.min(...points.map(([x]) => x)) - margin;
+  const top = Math.min(...points.map(([, y]) => y)) - margin;
+  const width = Math.max(...points.map(([x]) => x)) - left + margin;
+  const height = Math.max(...points.map(([, y]) => y)) - top + margin;
+  flow.width = Math.ceil(width * dpr);
+  flow.height = Math.ceil(height * dpr);
+  Object.assign(flow.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
+  const ctx = flow.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.translate(-left, -top);
+  ctx.strokeStyle = "#7041d4";
+  ctx.lineWidth = 2.4;
+  ctx.lineCap = "round";
+  const moving = !reducedMotion.matches;
+  if (moving) ctx.setLineDash([5, 30]);
+  flow.hidden = false;
+  const draw = time => {
+    ctx.clearRect(left, top, width, height);
+    if (moving) ctx.lineDashOffset = -(time / 23) % 35;
+    ctx.stroke(path);
+    if (moving) flowFrame = requestAnimationFrame(draw);
+  };
+  draw(performance.now());
+}
+
 function wire() {
+  cancelAnimationFrame(flowFrame);
+  flow.hidden = true;
   const rect = graph.getBoundingClientRect();
   const height = graph.offsetHeight + 6;
   const width = graph.offsetWidth + 6;
@@ -150,26 +182,32 @@ function wire() {
     return [((outgoing ? box.right : box.left) - rect.left) / view.scale,
       (box.top + box.height / 2 - rect.top) / view.scale];
   }
-  const groups = [[composer], ...[...rows.children].map(row => [...row.querySelectorAll("[data-wire]")])].filter(group => group.length);
+  const groups = [{ cards: [composer] }, ...[...rows.children].map(row => ({
+    key: row.dataset.row, cards: [...row.querySelectorAll("[data-wire]")],
+  })).filter(group => group.cards.length)];
+  const activeKey = workflowActivity()?.kind === "working" ? state.phase || "agent" : undefined;
   for (let index = 1; index < groups.length; index++) {
     const previous = groups[index - 1];
     const next = groups[index];
-    const sources = previous.map(card => point(card, true));
-    const destinations = next.map(card => point(card, false));
+    const sources = previous.cards.map(card => point(card, true));
+    const destinations = next.cards.map(card => point(card, false));
     const trunk = (Math.max(...sources.map(([x]) => x)) + Math.min(...destinations.map(([x]) => x))) / 2;
     const center = (height - 6) / 2;
-    ctx.beginPath();
+    const path = new Path2D();
     for (const [x, y] of sources) {
-      ctx.moveTo(x, y);
-      ctx.bezierCurveTo(trunk - 13, y, trunk - 12, center, trunk, center);
+      path.moveTo(x, y);
+      path.bezierCurveTo(trunk - 13, y, trunk - 12, center, trunk, center);
     }
     for (const [x, y] of destinations) {
-      ctx.moveTo(trunk, center);
-      ctx.bezierCurveTo(trunk + 12, center, trunk + 13, y, x, y);
+      path.moveTo(trunk, center);
+      path.bezierCurveTo(trunk + 12, center, trunk + 13, y, x, y);
     }
-    ctx.stroke();
+    ctx.stroke(path);
+    if (next.key === activeKey) animateFlow(path, [...sources, ...destinations, [trunk, center]], dpr);
   }
 }
+reducedMotion.addEventListener("change", wire);
+rows.addEventListener("animationend", event => { if (event.animationName === "reveal") wire(); });
 new ResizeObserver(wire).observe(graph);
 new ResizeObserver(() => { if (initial) frame(); }).observe(canvas);
 
@@ -350,6 +388,32 @@ function assetRow() {
   return group;
 }
 
+function workflowActivity(stage = state?.stages[state.phase]) {
+  if (!state) return undefined;
+  if (state.error || stage?.job === "failed") return { kind: "failed", text: stage?.job === "failed" ? "场景操作失败" : "连接异常" };
+  if (state.permissions?.length) return { kind: "waiting", text: "等待你授权" };
+  if (stage?.job === "running") return { kind: "working", text: "Blender 正在生成" };
+  if (stage?.job === "queued") return { kind: "working", text: "Blender 任务排队中" };
+  if (stage?.ready && !state.busy) return { kind: "waiting", text: "等待你确认" };
+  if (state.status === "connecting") return { kind: "working", text: "正在连接 Agent" };
+  if (state.status === "stopped") return { kind: "waiting", text: "已停止" };
+  if (state.busy) {
+    const text = stage?.ready ? "Agent 正在准备审阅" : stage?.status === "review" ? "Agent 正在检查" :
+      stage ? "Agent 正在处理" : "Agent 正在规划";
+    return { kind: "working", text };
+  }
+  if (stage?.purpose === "delivery") {
+    return stage.files?.length || example ? { kind: "done", text: "已交付" } : { kind: "waiting", text: "待导出" };
+  }
+  return { kind: "waiting", text: state.connected ? "等待你的回复" : "等待继续" };
+}
+
+function activityBadge(activity, className = "phase-state") {
+  const badge = node("span", className, activity.text);
+  badge.dataset.flow = activity.kind;
+  return badge;
+}
+
 function agentRow() {
   const group = node("section", "row");
   const card = node("article", "node agent");
@@ -359,17 +423,13 @@ function agentRow() {
   name.append(node("h2", "", "Agent"));
   const phase = stages[state.phase] || "准备";
   const currentStage = state.stages[state.phase];
-  const review = currentStage?.ready;
   const finished = currentStage?.purpose === "delivery" && (currentStage.files?.length || example);
-  const status = state.error ? "连接异常" : finished ? "已交付" : review ? "等待审阅" :
-    state.permissions?.length ? "等待授权" : state.status === "connecting" ? "正在连接" :
-      state.status === "stopped" ? "已停止" : state.busy ? "执行中" : "等待回复";
   let message = "正在理解任务";
   if (!example && !state.busy && !state.phase) message = "可以回复 Agent";
   if (state.phase) message = `当前阶段 · ${phase}`;
   if (finished) message = "已生成交付产物";
   name.append(node("p", "", message));
-  title.append(icon("spark", "stamp"), name, node("span", `agent-phase${state.busy ? " active" : ""}`, status));
+  title.append(icon("spark", "stamp"), name, activityBadge(workflowActivity(currentStage), "agent-phase"));
   card.append(title);
   const budget = budgetDisplay(currentStage);
   if (budget) card.append(budget);
@@ -435,7 +495,7 @@ function budgetDisplay(stage) {
   return group;
 }
 
-function geometryRow(stage, structuralPreview) {
+function geometryRow(stage, structuralPreview, activity) {
   const group = node("section", "row group");
   const title = node("div", "section-title", "几何");
   const models = stage.objects ?? [];
@@ -475,6 +535,7 @@ function geometryRow(stage, structuralPreview) {
     }).catch(() => {});
   if (!cards.children.length) cards.append(tile({ name: "正在构建几何", subtitle: "等待首个结构产物" }));
   group.append(title);
+  if (activity && !stage.ready) group.append(activityBadge(activity));
   const budget = budgetDisplay(stage);
   if (budget) {
     const summary = node("div", "geometry-budget");
@@ -483,7 +544,7 @@ function geometryRow(stage, structuralPreview) {
   }
   group.append(cards);
   if (stage.ready && state.phase === stage.phase) {
-    const reviewCard = stageRow(stage).firstElementChild;
+    const reviewCard = stageRow(stage, activity).firstElementChild;
     reviewCard.removeAttribute("data-wire");
     reviewCard.querySelectorAll(".port-in, .port").forEach(port => port.remove());
     group.append(reviewCard);
@@ -494,22 +555,24 @@ const sampleLabel = {
   geometry: "场景结构", composition: "白模场景", materials: "材质预览", materials_base: "材质预览",
   lighting: "灯光预览", lighting_base: "灯光预览", appearance: "外观预览", final: "交付预览",
 };
-function stageRow(stage) {
+function stageRow(stage, activity) {
   const { phase } = stage;
   const group = node("section", "row");
   const card = node("article", `node phase${state.phase === phase ? " current" : ""}`);
   const head = node("div", "node-head");
   const text = node("div");
-  text.append(node("h2", "", stages[phase]), node("p", "", `${sampleLabel[phase]} · 第 ${stage.iteration} 版`));
-  const status = stage.ready && state.phase === phase ? "待确认" : stage.job === "failed" ? "需处理" :
-    stage.purpose === "delivery" || state.phase !== phase ? "已完成" : stage.job === "running" ? "生成中" : "当前阶段";
-  head.append(icon(phase === "composition" ? "model" : "photo", "stamp"), text, node("span", "phase-state", status));
+  const hasPreview = stage.render || stage.glb || stage.sample;
+  text.append(node("h2", "", stages[phase]), node("p", "", hasPreview
+    ? `${sampleLabel[phase]} · 第 ${stage.iteration} 版` : "预览生成后将在这里显示"));
+  const badge = activityBadge(activity ?? { kind: "done", text: "已完成" });
+  head.append(icon(phase === "composition" ? "model" : "photo", "stamp"), text, badge);
+  if (activity?.kind === "working") card.classList.add("working");
   card.append(head);
   if (phase !== "geometry") {
     const budget = budgetDisplay(stage);
     if (budget) card.append(budget);
   }
-  if (stage.render || stage.glb || stage.sample) {
+  if (hasPreview) {
     const preview = node("button", "media-button");
     preview.type = "button";
     preview.setAttribute("aria-label", `查看${sampleLabel[phase]}`);
@@ -623,6 +686,10 @@ function syncRow(key, data, create) {
 }
 function render() {
   const layout = [];
+  const progress = workflowActivity();
+  const announcement = state ? `${stages[state.phase] ?? "工作流"} · ${progress.text}` : "";
+  const live = $("workflow-status");
+  if (live.textContent !== announcement) live.textContent = announcement;
   if (assets.length) layout.push(syncRow("assets", { assets, locked: Boolean(state) }, assetRow));
   if (state) {
     const { phase, status, connected, busy, error, activity, text, permissions, stageBudgets } = state;
@@ -636,8 +703,10 @@ function render() {
       const preview = stage.phase === "geometry" && (stage.glb ? stage :
         (state.phase !== "geometry" && composition?.glb && composition.iteration >= stage.iteration &&
           composition.revisionId === stage.revisionId ? composition : undefined));
-      layout.push(syncRow(stage.phase, { stage, previewUrl: preview?.glb, active: state.phase === stage.phase, busy: stage.ready && state.busy },
-        () => stage.phase === "geometry" ? geometryRow(stage, preview) : stageRow(stage)));
+      const active = state.phase === stage.phase;
+      const activity = active ? progress : undefined;
+      layout.push(syncRow(stage.phase, { stage, previewUrl: preview?.glb, activity, busy: stage.ready && state.busy },
+        () => stage.phase === "geometry" ? geometryRow(stage, preview, activity) : stageRow(stage, activity)));
       if (stage.attachments?.length) layout.push(syncRow(`${stage.phase}-assets`, stage.attachments, () => {
         const group = node("section", "row group");
         const cards = node("div", "cards");

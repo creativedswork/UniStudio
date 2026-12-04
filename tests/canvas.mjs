@@ -118,8 +118,48 @@ try {
   assert.deepEqual(thumbnails.map(image => image.label), ["网背椅", "显示器"]);
   assert.notEqual(thumbnails[0].src, thumbnails[1].src);
   assert.equal(glbRequests, 1);
+  const progress = await browser.newPage();
+  progress.on("pageerror", error => errors.push(error.message));
+  await progress.addInitScript(() => sessionStorage.setItem("unistudio-run", "workflow-test"));
+  const activeStage = { phase: "appearance", iteration: 5, revisionId: null, job: "running", status: "edit" };
+  const run = { id: "workflow-test", prompt: "外观检查", connected: true, assets: [], status: "running",
+    busy: true, phase: "appearance", stages: { appearance: activeStage } };
+  await progress.route("**/api/runs/workflow-test", route => route.fulfill({ json: run }));
+  await progress.goto(`http://127.0.0.1:${process.env.STUDIO_PORT || 4370}/`);
+  const badge = progress.locator("[data-row=appearance] .phase-state");
+  const flow = progress.locator("#flow");
+  await badge.getByText("Blender 正在生成", { exact: true }).waitFor();
+  await flow.waitFor({ state: "visible" });
+  const frame = await flow.evaluate(element => element.toDataURL());
+  await progress.waitForFunction(previous => document.getElementById("flow").toDataURL() !== previous, frame);
+  await progress.screenshot({ path: `${qa}/workflow-progress.png`, animations: "disabled" });
+
+  await progress.emulateMedia({ reducedMotion: "reduce" });
+  await progress.waitForFunction(() => document.getElementById("flow").getContext("2d").getLineDash().length === 0);
+  assert.equal(await flow.evaluate(element => element.getContext("2d").lineDashOffset), 0);
+
+  Object.assign(activeStage, { job: "done", status: "review" });
+  await badge.getByText("Agent 正在检查", { exact: true }).waitFor();
+  await flow.waitFor({ state: "visible" });
+  await progress.emulateMedia({ reducedMotion: "no-preference" });
+
+  Object.assign(activeStage, { ready: true, status: "awaiting_review" });
+  Object.assign(run, { busy: false, status: "idle" });
+  await badge.getByText("等待你确认", { exact: true }).waitFor();
+  await flow.waitFor({ state: "hidden" });
+  assert.equal(await badge.getAttribute("data-flow"), "waiting");
+
+  Object.assign(activeStage, { ready: false, job: "failed", status: "edit", error: "test error" });
+  await badge.getByText("场景操作失败", { exact: true }).waitFor();
+  await flow.waitFor({ state: "hidden" });
+
+  Object.assign(run, { phase: "final", stages: { ...run.stages,
+    final: { phase: "final", iteration: 6, purpose: "delivery", status: "completed", files: [] },
+  } });
+  await progress.locator("[data-row=final] .phase-state").getByText("待导出", { exact: true }).waitFor();
+  await flow.waitFor({ state: "hidden" });
   assert.deepEqual(errors, []);
-  console.log("横向画布、资产分支、阶段轮数、独立修订轮数、对象缩略图、白模预览和移动端均通过");
+  console.log("横向画布、资产分支、阶段轮数、独立修订轮数、对象缩略图、白模预览、运行态动效和移动端均通过");
 } finally {
   await browser.close();
 }

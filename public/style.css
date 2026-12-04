@@ -66,7 +66,8 @@ button:disabled { cursor: default; opacity: .55; }
 #graph, #rows { display: flex; align-items: center; gap: 68px; }
 #graph { position: relative; z-index: 1; pointer-events: none; }
 #rows:empty { display: none; }
-#edges { position: absolute; z-index: 0; inset: 0; pointer-events: none; }
+#edges, #flow { position: absolute; z-index: 0; pointer-events: none; }
+#edges { inset: 0; }
 .node { position: relative; background: var(--paper); border: 1px solid #dcd5ed; box-shadow: var(--shadow); border-radius: 14px; pointer-events: auto; min-width: 0; }
 .composer {
   --composer-inset: 22px;
@@ -142,7 +143,25 @@ button.tile:hover { border-color: #9a79da; box-shadow: 0 0 0 3px #b8a1ed30, var(
   background: #eae4f8; color: var(--accent-ink); padding: 5px 8px;
 }
 .agent-phase { color: #eee6ff; background: #624c88; }
-.agent .agent-phase.active { box-shadow: 0 0 0 3px #b08ff844; }
+.agent-phase[data-flow="working"], .phase-state[data-flow="working"] { display: inline-flex; gap: 6px; align-items: center; }
+[data-flow="working"]::before {
+  content: "";
+  width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+  animation: status-pulse 1.55s ease-out infinite;
+}
+.phase-state[data-flow="waiting"] { background: #f9eddb; color: #775126; }
+.phase-state[data-flow="failed"] { background: #fbe9ef; color: #963453; }
+.phase-state[data-flow="done"] { background: #edebf0; color: #625c70; }
+.row > .phase-state { margin-left: 0; }
+.phase.working { box-shadow: 0 0 0 2px #a381e233, var(--shadow); }
+@keyframes status-pulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 transparent; }
+  50% { opacity: .7; box-shadow: 0 0 0 3px #976add50; }
+}
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px;
+  padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
 .phase {
   width: 320px; padding: 11px; color: var(--ink);
 }
