@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { FullScreenQuad } from "three/addons/postprocessing/Pass.js";
 
 const thumbnails = new Map();
 let thumbnailRenderer;
@@ -159,7 +160,7 @@ function loadModel(model) {
     }
     return resolved.href;
   });
-  return new GLTFLoader(manager).loadAsync(modelUrl.href).then(result => result.scene);
+  return new GLTFLoader(manager).loadAsync(modelUrl.href);
 }
 
 function indexMeshes(root) {
@@ -199,15 +200,157 @@ function modelScene() {
   return scene;
 }
 
+function deliveryAsset(model, delivery, name) {
+  const archived = delivery.assets?.find(asset => asset.name === name)?.url;
+  if (archived) return archived;
+  // Runs still connected to an older Studio can read the sibling files of their published GLB.
+  const url = new URL(model, location.href);
+  if (!/^\/artifacts\/scene_[a-f0-9-]+\/artifacts\/\d+\/final[.]glb$/.test(url.pathname)) return;
+  url.pathname = url.pathname.replace(/final[.]glb$/, name);
+  return url.href;
+}
+
+async function loadProfile(model, delivery) {
+  const url = deliveryAsset(model, delivery, "render-profile.json");
+  if (!url) return;
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return;
+    const profile = await response.json();
+    if (profile.iteration === delivery.iteration && profile.colorManagement && profile.world && Array.isArray(profile.lights)) return profile;
+  } catch { /* Exported GLB lights and cameras still work without a profile. */ }
+}
+
+async function deliveryLighting(scene, root, profile, environmentUrl) {
+  let hasLights = false;
+  const restored = new Set(profile?.lights.filter(light => light.worldMatrix?.length === 16)
+    .map(light => THREE.PropertyBinding.sanitizeNodeName(light.name)));
+  root.traverse(object => {
+    if (!object.isLight) return;
+    hasLights = true;
+    if (restored.has(object.name)) object.visible = false;
+  });
+  if (!profile) return { hasLights };
+  if (profile.lights.some(light => light.type === "AREA")) {
+    const { RectAreaLightUniformsLib } = await import("three/addons/lights/RectAreaLightUniformsLib.js");
+    RectAreaLightUniformsLib.init();
+  }
+  for (const light of profile.lights) {
+    if (light.worldMatrix?.length !== 16) continue;
+    const color = new THREE.Color().fromArray(light.color);
+    const energy = Math.max(light.energy ?? 0, 0);
+    let source;
+    if (light.type === "AREA") {
+      source = new THREE.RectAreaLight(color, 1, Math.max(.01, light.size),
+        Math.max(.01, ["RECTANGLE", "ELLIPSE"].includes(light.shape) ? light.sizeY : light.size));
+    } else if (light.type === "SUN") source = new THREE.DirectionalLight(color, energy);
+    else if (light.type === "SPOT") {
+      source = new THREE.SpotLight(color, energy / (4 * Math.PI), 0,
+        THREE.MathUtils.clamp(light.spotSize / 2, .01, Math.PI / 2), light.spotBlend);
+    } else source = new THREE.PointLight(color);
+    if (source.isRectAreaLight || source.isPointLight) source.power = energy;
+    new THREE.Matrix4().fromArray(light.worldMatrix).decompose(source.position, source.quaternion, source.scale);
+    scene.add(source);
+    if (source.target) {
+      source.target.position.set(0, 0, -1).applyQuaternion(source.quaternion).add(source.position);
+      scene.add(source.target);
+    }
+  }
+  let environment;
+  if (profile.world.environmentUri && environmentUrl) {
+    try {
+      const { EXRLoader } = await import("three/addons/loaders/EXRLoader.js");
+      environment = await new EXRLoader().loadAsync(environmentUrl);
+    } catch { /* Fall back to the exported background color. */ }
+  }
+  if (!environment) {
+    const rgba = [...profile.world.color.slice(0, 3), 1];
+    environment = new THREE.DataTexture(new Float32Array([...rgba, ...rgba]), 2, 1, THREE.RGBAFormat, THREE.FloatType);
+    environment.needsUpdate = true;
+  }
+  environment.colorSpace = THREE.LinearSRGBColorSpace;
+  environment.mapping = THREE.EquirectangularReflectionMapping;
+  scene.environment = environment;
+  scene.environmentIntensity = profile.world.strength;
+  scene.environmentRotation.y = profile.world.environmentRotationY ?? 0;
+  if (!profile.render?.filmTransparent) {
+    scene.background = environment;
+    scene.backgroundIntensity = scene.environmentIntensity;
+    scene.backgroundRotation.y = scene.environmentRotation.y;
+  }
+  return { hasLights: true, environment };
+}
+
+function deliveryCamera(root, profile) {
+  const cameras = [];
+  root.traverse(object => { if (object.isCamera) cameras.push(object); });
+  const profileCamera = profile?.camera?.name && cameras.find(camera => camera.name === THREE.PropertyBinding.sanitizeNodeName(profile.camera.name));
+  const selected = profileCamera ?? cameras.find(camera => camera.name === "Reference_Camera_1") ?? cameras[0];
+  if (!selected) return;
+  const camera = selected.clone(false);
+  selected.getWorldPosition(camera.position);
+  selected.getWorldQuaternion(camera.quaternion);
+  camera.scale.set(1, 1, 1);
+  const aspect = (profile?.render?.resolutionX / profile?.render?.resolutionY) || camera.aspect || 1;
+  const projection = profileCamera && profile.camera.projectionMatrix?.length === 16 ? new THREE.Matrix4().fromArray(profile.camera.projectionMatrix) : undefined;
+  return { camera, aspect, projection };
+}
+
+async function deliveryColorTransform(profile) {
+  const lut = profile?.colorManagement.displayLut;
+  if (!lut?.uri?.startsWith("data:image/png;base64,") || !(lut.size > 1 && lut.maxLinear > 0)) return;
+  let texture;
+  try {
+    texture = await new THREE.TextureLoader().loadAsync(lut.uri);
+  } catch { return; }
+  texture.minFilter = texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = false;
+  const buffer = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+  const quad = new FullScreenQuad(new THREE.ShaderMaterial({
+    toneMapped: false, depthTest: false, depthWrite: false,
+    uniforms: { source: { value: buffer.texture }, lut: { value: texture },
+      size: { value: lut.size }, maxLinear: { value: lut.maxLinear } },
+    vertexShader: "varying vec2 vUv; void main(){vUv=uv;gl_Position=vec4(position.xy,0.0,1.0);}",
+    fragmentShader: `
+      uniform sampler2D source, lut;
+      uniform float size, maxLinear;
+      varying vec2 vUv;
+      void main() {
+        vec4 color = texture2D(source, vUv);
+        // Blender stores the sampled linear-to-display transform as horizontal blue slices.
+        vec3 p = pow(clamp(color.rgb / maxLinear, 0.0, 1.0), vec3(1.0/3.0)) * (size-1.0);
+        float blue = floor(p.b);
+        float row = (p.g + 0.5) / size;
+        vec3 lower = texture2D(lut, vec2((p.r + blue * size + 0.5) / (size * size), row)).rgb;
+        vec3 upper = texture2D(lut, vec2((p.r + min(blue+1.0,size-1.0) * size + 0.5) / (size * size), row)).rgb;
+        gl_FragColor = vec4(mix(lower, upper, fract(p.b)), color.a);
+      }`,
+  }));
+  return {
+    render(display, scene, camera) {
+      buffer.setSize(display.domElement.width, display.domElement.height);
+      display.setRenderTarget(buffer);
+      display.render(scene, camera);
+      display.setRenderTarget(null);
+      quad.render(display);
+    },
+    dispose() { buffer.dispose(); quad.material.dispose(); quad.dispose(); texture.dispose(); },
+  };
+}
+
+function fitDistance(extent, aspect) {
+  const angle = THREE.MathUtils.degToRad(20);
+  return 1.1 * extent / Math.sin(Math.min(angle, Math.atan(aspect * Math.tan(angle))));
+}
+
 function modelCamera(bounds, aspect) {
   const { center, radius } = bounds.getBoundingSphere(new THREE.Sphere());
   const extent = radius || 1;
-  const angle = THREE.MathUtils.degToRad(20);
-  const distance = 1.1 * extent / Math.sin(Math.min(angle, Math.atan(aspect * Math.tan(angle))));
-  const camera = new THREE.PerspectiveCamera(40, aspect, Math.max(extent * 0.01, distance - extent * 1.5), distance + extent * 3);
+  const distance = fitDistance(extent, aspect);
+  const camera = new THREE.PerspectiveCamera(40, aspect, distance - extent * 1.05, distance + extent * 1.05);
   camera.position.copy(center).addScaledVector(new THREE.Vector3(1, .66, 1.3).normalize(), distance);
   camera.lookAt(center);
-  return { camera, center };
+  return { camera, center, extent };
 }
 
 function thumbnailCamera(bounds, aspect) {
@@ -242,7 +385,7 @@ export function objectThumbnails(model, ids) {
   if (!modelThumbnailBatches.has(key)) {
     // Cache the current structural previews and release each source GLB after its batch.
     if (modelThumbnailBatches.size >= 4) modelThumbnailBatches.delete(modelThumbnailBatches.keys().next().value);
-    const batch = loadModel(model).then(async root => {
+    const batch = loadModel(model).then(async ({ scene: root }) => {
       const output = new Map();
       const clay = new THREE.MeshStandardMaterial({ color: 0x746f85, roughness: .87, side: THREE.DoubleSide });
       try {
@@ -278,44 +421,182 @@ export function objectThumbnails(model, ids) {
   return modelThumbnailBatches.get(key);
 }
 
-export async function openPreview(target, { model, sample, nodeId }) {
+export async function openPreview(target, { model, sample, nodeId, delivery }) {
   let scene;
   let camera;
   let center;
+  let extent;
   let root;
-  const width = Math.max(target.clientWidth, 300), height = Math.min(420, width * .62);
+  let profile, shot, environment;
+  const initialAspect = Math.max(target.clientWidth, 1) / Math.max(target.clientHeight, 1);
   if (model) {
-    root = await loadModel(model);
+    const [gltf, exportedProfile] = await Promise.all([loadModel(model), delivery && loadProfile(model, delivery)]);
+    root = gltf.scene;
+    profile = exportedProfile;
     const objects = nodeId ? isolatedMeshes(indexMeshes(root).get(nodeId)) : root;
     const bounds = new THREE.Box3().setFromObject(objects);
     if (bounds.isEmpty()) {
       release(root);
       throw new Error("没有可预览的网格");
     }
-    scene = modelScene();
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color("#e8e3ef");
+    if (delivery) {
+      const lighting = await deliveryLighting(scene, root, profile, deliveryAsset(model, delivery, "environment.exr"));
+      environment = lighting.environment;
+      if (!lighting.hasLights) scene = modelScene();
+      shot = deliveryCamera(root, profile);
+    } else scene = modelScene();
     scene.add(objects);
-    ({ camera, center } = modelCamera(bounds, width / height));
+    ({ camera, center, extent } = modelCamera(bounds, initialAspect));
   } else {
     scene = stageScene(sample);
-    camera = sampleCamera(sample, width / height);
+    camera = sampleCamera(sample, initialAspect);
     center = new THREE.Vector3(0, .7, 0);
   }
+  const orbitCamera = camera;
+  if (shot) camera = shot.camera;
   const display = renderer();
+  const colorTransform = display.extensions.has("EXT_color_buffer_float") && await deliveryColorTransform(profile);
+  if (profile) {
+    display.toneMapping = colorTransform ? THREE.NoToneMapping : profile.colorManagement.viewTransform?.toLowerCase().includes("agx") ?
+      THREE.AgXToneMapping : THREE.LinearToneMapping;
+    display.toneMappingExposure = 2 ** (profile.colorManagement.exposure ?? 0);
+  }
   display.setPixelRatio(Math.min(devicePixelRatio, 1.75));
-  display.setSize(width, height, false);
   display.domElement.setAttribute("aria-label", "可旋转的 3D 场景");
+  display.domElement.tabIndex = 0;
   target.replaceChildren(display.domElement);
+  const startingCamera = shot && camera.clone(false);
+  const startingTarget = shot && camera.getWorldDirection(new THREE.Vector3())
+    .multiplyScalar(camera.position.distanceTo(center) || extent).add(camera.position);
   const controls = new OrbitControls(camera, display.domElement);
-  controls.target.copy(center);
-  const draw = () => display.render(scene, camera);
-  controls.addEventListener("change", draw);
+  controls.target.copy(startingTarget || center);
+  const initialDistance = camera.position.distanceTo(center);
+  if (extent) controls.minDistance = extent * (shot ? .02 : 1.05);
   controls.update();
-  draw();
-  return () => {
-    controls.dispose();
-    release(root ?? scene);
-    display.dispose();
-    display.forceContextLoss();
-    display.domElement.remove();
+  if (startingCamera) camera.quaternion.copy(startingCamera.quaternion);
+  const forward = new THREE.Vector3();
+  const offset = new THREE.Vector3();
+  const draw = () => {
+    if (extent && camera === orbitCamera) {
+      const depth = offset.subVectors(center, camera.position).dot(camera.getWorldDirection(forward));
+      const margin = extent * 1.05;
+      camera.near = Math.max(extent * .002, depth - margin);
+      camera.far = Math.max(camera.near + 2 * margin, depth + margin);
+    }
+    camera.updateProjectionMatrix();
+    if (camera === shot?.camera && shot.projection) {
+      camera.projectionMatrix.copy(shot.projection);
+      if (camera.isOrthographicCamera) {
+        camera.projectionMatrix.elements[0] *= camera.zoom;
+        camera.projectionMatrix.elements[5] *= camera.zoom;
+      }
+      camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+    }
+    if (colorTransform) colorTransform.render(display, scene, camera);
+    else display.render(scene, camera);
+  };
+  const resize = () => {
+    const { clientWidth: width, clientHeight: height } = target;
+    if (!width || !height) return;
+    const aspect = width / height;
+    if (camera === shot?.camera) {
+      display.setSize(Math.round(Math.min(width, height * shot.aspect)), Math.round(Math.min(height, width / shot.aspect)));
+      if (camera.isPerspectiveCamera) camera.aspect = shot.aspect;
+    } else if (extent) {
+      display.setSize(width, height);
+      const scale = fitDistance(extent, aspect) / fitDistance(extent, camera.aspect);
+      camera.position.sub(controls.target).multiplyScalar(scale).add(controls.target);
+      camera.aspect = aspect;
+    } else {
+      display.setSize(width, height);
+      camera.right = camera.top * aspect;
+      camera.left = -camera.right;
+    }
+    draw();
+  };
+  resize();
+  const observer = new ResizeObserver(resize);
+  observer.observe(target);
+  controls.addEventListener("change", draw);
+  const pressed = new Set();
+  const right = new THREE.Vector3(), movement = new THREE.Vector3();
+  const keys = ["KeyW", "KeyA", "KeyS", "KeyD"];
+  let movementFrame = 0, previousTime;
+  function clearMovement() {
+    pressed.clear();
+    cancelAnimationFrame(movementFrame);
+    movementFrame = 0;
+  }
+  function move(now) {
+    const seconds = THREE.MathUtils.clamp((now - previousTime) / 1000, 0, .05);
+    previousTime = now;
+    const ahead = Number(pressed.has("KeyW")) - Number(pressed.has("KeyS"));
+    const across = Number(pressed.has("KeyD")) - Number(pressed.has("KeyA"));
+    if (ahead || across) {
+      camera.getWorldDirection(forward);
+      right.setFromMatrixColumn(camera.matrixWorld, 0).normalize();
+      const speed = THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) * .25, .2, 16);
+      movement.copy(forward).multiplyScalar(ahead).addScaledVector(right, across).normalize().multiplyScalar(seconds * speed);
+      camera.position.add(movement);
+      controls.target.add(movement);
+      draw();
+    }
+    movementFrame = requestAnimationFrame(move);
+  }
+  const focus = () => display.domElement.focus({ preventScroll: true });
+  display.domElement.addEventListener("pointerdown", focus);
+  display.domElement.addEventListener("keydown", event => {
+    if (!keys.includes(event.code) || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    event.preventDefault();
+    pressed.add(event.code);
+    if (!movementFrame) {
+      const now = performance.now();
+      previousTime = now - 16;
+      move(now);
+    }
+  });
+  display.domElement.addEventListener("keyup", event => {
+    if (pressed.delete(event.code) && !pressed.size) clearMovement();
+  });
+  display.domElement.addEventListener("blur", clearMovement);
+  window.addEventListener("blur", clearMovement);
+  return {
+    fit() {
+      offset.subVectors(camera.position, controls.target).normalize();
+      camera = orbitCamera;
+      controls.object = camera;
+      if (extent) controls.minDistance = extent * 1.05;
+      const distance = extent ? fitDistance(extent, camera.aspect) : initialDistance;
+      camera.position.copy(center).addScaledVector(offset, distance);
+      camera.zoom = 1;
+      controls.target.copy(center);
+      controls.update();
+      resize();
+    },
+    resetCamera: shot && (() => {
+      camera = shot.camera;
+      controls.object = camera;
+      camera.position.copy(startingCamera.position);
+      camera.zoom = startingCamera.zoom;
+      controls.target.copy(startingTarget);
+      controls.minDistance = extent * .02;
+      controls.update();
+      camera.quaternion.copy(startingCamera.quaternion);
+      resize();
+    }),
+    dispose() {
+      clearMovement();
+      window.removeEventListener("blur", clearMovement);
+      observer.disconnect();
+      controls.dispose();
+      release(root ?? scene);
+      environment?.dispose();
+      colorTransform && colorTransform.dispose();
+      display.dispose();
+      display.forceContextLoss();
+      display.domElement.remove();
+    },
   };
 }

@@ -19,11 +19,11 @@ UniStudio 是一个本地 Blender 场景工作台，用来创建可编辑的 3D 
 | 系统与浏览器 | macOS 或 Linux。使用支持 WebGL 2 的浏览器查看交互式 3D 预览。本地 Blender 启动脚本使用 `lsof` 和 `ps`。 |
 | Node.js | Node.js 22 或更新版本，带 npm。 [Node.js 下载](https://nodejs.org/en/download) |
 | Blender | Blender 4.5 或更新版本。本地联调使用 Blender 5.1.1。Studio 默认在 macOS 使用标准应用安装路径，在 Linux 从 `PATH` 查找 `blender`。自定义安装位置时，设置 `BLENDER_BIN` 为 Blender 可执行文件的绝对路径。 [Blender 下载](https://www.blender.org/download/) |
-| UniBlenderScene MCP | 在 UniBlenderScene 源码目录安装依赖并构建。点击「启动 Agent」时，Studio 会启动或复用本地 MCP 服务和专用 Blender 进程。建议使用下方快速开始中的已验证版本。 [UniBlenderScene 源码](https://github.com/creativedswork/UniBlenderScene/tree/510f84b6fb5515f5db5e09c25193069c212dfdc7) |
+| UniBlenderScene MCP | 在 UniBlenderScene 源码目录安装依赖并构建。点击「启动 Agent」时，Studio 会启动或复用本地 MCP 服务和专用 Blender 进程。请使用下方的 v0.10.2 提交以获得热力图和回溯修订。 [UniBlenderScene 源码](https://github.com/creativedswork/UniBlenderScene/tree/3bdb401f4915cb16bfd23ce9085c12dc5039836a) |
 | Codex / ChatGPT | 本地 Agent 通过 Codex ACP 运行。以 ChatGPT 登录为例，安装 Codex CLI 后运行 `codex login status`，需要登录时运行 `codex login` 并在浏览器完成授权。使用 ChatGPT 登录时使用该账号的 Codex 用量。Studio 默认通过 npm 启动 `codex-acp@2.13.0`。 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) · [登录方式](https://learn.chatgpt.com/docs/auth) |
 | 网络与磁盘 | 安装源码和依赖需要访问 GitHub 与 npm。为项目上传、Blender 渲染和 GLB 导出预留磁盘空间。 |
 
-生成独立 3D 资产时，可以按场景需求另外配置资产服务。已有 GLB 可以直接上传。 [UniBlenderScene 资产工作流](https://github.com/creativedswork/UniBlenderScene/blob/510f84b6fb5515f5db5e09c25193069c212dfdc7/skills/blender-scene/references/assets.md)
+生成独立 3D 资产时，可以按场景需求另外配置资产服务。已有 GLB 可以直接上传。 [UniBlenderScene 资产工作流](https://github.com/creativedswork/UniBlenderScene/blob/3bdb401f4915cb16bfd23ce9085c12dc5039836a/skills/blender-scene/references/assets.md)
 
 ## 快速开始
 
@@ -45,12 +45,12 @@ UniStudio 是一个本地 Blender 场景工作台，用来创建可编辑的 3D 
 <details>
 <summary>手动启动</summary>
 
-在一个准备存放两个项目的目录中运行以下命令。UniBlenderScene 的 `510f84b` 提交对应已与当前 Studio 联调的版本。
+在一个准备存放两个项目的目录中运行以下命令。UniBlenderScene 固定到包含最终热力图对比和回溯修订的 v0.10.2 提交 `3bdb401`。
 
 ```sh
 git clone https://github.com/creativedswork/UniStudio.git
 git clone https://github.com/creativedswork/UniBlenderScene.git CodexBlenderPlugin
-git -C CodexBlenderPlugin checkout --detach 510f84b6fb5515f5db5e09c25193069c212dfdc7
+git -C CodexBlenderPlugin checkout --detach 3bdb401f4915cb16bfd23ce9085c12dc5039836a
 (cd CodexBlenderPlugin && npm ci && npm run build)
 cd UniStudio
 npm ci
@@ -66,8 +66,9 @@ codex login status
 ### 创建第一个场景
 
 1. 在「创建场景」节点描述你想做的场景。可以拖入最多 4 个 PNG、JPG、WebP 或 GLB 文件，每个文件最大 32 MB。
-2. 点击「启动 Agent」，跟随画布上的进度查看几何对象。构图停在「等待你确认」时，打开白模预览，选择「确认构图」或「要求修改」。
-3. 在「最终交付」卡查看渲染并下载交付文件。导出中断时，使用「继续导出」从已审阅的版本重试。
+2. 点击「启动 Agent」，跟随画布上的进度查看几何对象。点击阶段或 3D 资产卡片可向下展开详情，点击图片资产可直接看大图。构图停在「等待你确认」时，可在卡片下方确认或要求修改。点击预览右上角的角标打开 3D，拖动旋转、滚轮缩放，或按 WASD 移动视角。
+3. 有参考图时，打开「热力图差异对比」节点查看参考图、渲染和差异。授权修订后，新一轮从目标阶段分叉，上一轮自动收成摘要卡。点击摘要卡可展开原流程，点击背景框上的轮次标题可收起。也可以从修订节点直接打开回溯依据或修正前的版本。
+4. 打开「最终交付」节点查看渲染并下载交付文件。导出中断时，在详情里选择「继续导出」，从已审阅的版本重试。
 
 滚动缩放画布，拖动空白处或按住 Shift 滚动可横向平移。阶段卡显示已用轮数和上限，Agent 卡可展开查看各阶段轮数。Studio 将上传、场景运行数据和预览保存在 `.canova/runs/studio/`，重启后可恢复上次的画布与交付状态。
 

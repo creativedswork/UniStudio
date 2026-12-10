@@ -7,13 +7,18 @@ const edges = $("edges");
 const flow = $("flow");
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const rows = $("rows");
+const detailPanel = $("detail-workflow");
 const savedRows = new Map();
+const liveEvidence = new Map();
+const expandedHistory = new Set();
+const roundFrames = new Map();
 const stages = {
   geometry: "几何", composition: "构图", materials: "材质", materials_base: "基础材质",
-  lighting: "灯光", lighting_base: "基础灯光", appearance: "外观", final: "最终交付",
+  lighting: "灯光", lighting_base: "基础灯光", appearance: "外观", final: "最终交付", planning_patch: "规划",
 };
 const objects = {
   planned: "待构建", built: "已构建", hidden: "隐藏", unsupported: "待解决", effect_only: "效果",
+  building: "正在生成", generated: "已生成 · 待组装", failed: "生成失败", missing: "未生成",
 };
 const demoAssets = [
   { name: "高山木屋参考", extension: ".jpg", sample: "color" },
@@ -33,10 +38,13 @@ let pollTimer;
 let demoTimer;
 let inspectionVersion = 0;
 let closePreview;
+let expandedCard;
+let alignedRows = [];
 let demoModule;
 let flowFrame;
 let startingExport = false;
 let exportMessage = "";
+let selectedSceneRegion;
 const runKey = "unistudio-run";
 
 function node(tag, className, text) {
@@ -66,6 +74,7 @@ function paintIcon(element) {
     minus: [[[5, 11], [17, 11]]],
     close: [[[5, 5], [17, 17]], [[17, 5], [5, 17]]],
     fit: [[[3, 8], [3, 3], [8, 3]], [[14, 3], [19, 3], [19, 8]], [[19, 14], [19, 19], [14, 19]], [[8, 19], [3, 19], [3, 14]]],
+    window: [[[12, 4], [18, 4], [18, 10]], [[18, 4], [10, 12]], [[9, 5], [4, 5], [4, 18], [17, 18], [17, 13]]],
     prompt: [[[3, 5], [19, 5], [19, 16], [10, 16], [6, 19], [6, 16], [3, 16], [3, 5]], [[7, 9], [15, 9]], [[7, 12], [12, 12]]],
     spark: [[[11, 2], [13.5, 8.5], [20, 11], [13.5, 13.5], [11, 20], [8.5, 13.5], [2, 11], [8.5, 8.5], [11, 2]]],
     model: [[[11, 2], [19, 6.5], [19, 15.5], [11, 20], [3, 15.5], [3, 6.5], [11, 2]], [[3, 6.5], [11, 11], [19, 6.5]], [[11, 11], [11, 20]]],
@@ -108,6 +117,7 @@ function updateView() {
   canvas.style.setProperty("--grid-x", `${view.x % (24 * view.scale)}px`);
   canvas.style.setProperty("--grid-y", `${view.y % (24 * view.scale)}px`);
   $("zoom").value = `${Math.round(view.scale * 100)}%`;
+  positionRoundTitles();
 }
 function zoom(next, x = canvas.clientWidth / 2, y = canvas.clientHeight / 2) {
   const scale = Math.min(1.65, Math.max(.1, next));
@@ -169,6 +179,7 @@ function wire() {
   cancelAnimationFrame(flowFrame);
   flow.hidden = true;
   const rect = graph.getBoundingClientRect();
+  measureRoundFrames(rect);
   const height = graph.offsetHeight + 6;
   const width = graph.offsetWidth + 6;
   const dpr = Math.min(1.5, 8192 / Math.max(width, height));
@@ -182,20 +193,27 @@ function wire() {
   ctx.lineWidth = 1.5;
   function point(card, outgoing) {
     const box = card.getBoundingClientRect();
+    const port = card.querySelector(outgoing ? ":scope > .port" : ":scope > .port-in")?.getBoundingClientRect();
     return [((outgoing ? box.right : box.left) - rect.left) / view.scale,
-      (box.top + box.height / 2 - rect.top) / view.scale];
+      ((port ? port.top + port.height / 2 : box.top + box.height / 2) - rect.top) / view.scale];
   }
-  const groups = [{ cards: [composer] }, ...[...rows.children].map(row => ({
-    key: row.dataset.row, cards: [...row.querySelectorAll("[data-wire]")],
-  })).filter(group => group.cards.length)];
-  const activeKey = workflowActivity()?.kind === "working" ? state.phase || "agent" : undefined;
-  for (let index = 1; index < groups.length; index++) {
-    const previous = groups[index - 1];
-    const next = groups[index];
+  const lanes = new Map([["main", [{ key: "input", cards: [composer], row: composer }]]]);
+  const byKey = new Map();
+  for (const row of rows.children) {
+    const cards = [...row.querySelectorAll("[data-wire]")];
+    if (!cards.length) continue;
+    const group = { key: row.dataset.row, row, cards };
+    const lane = row.dataset.lane;
+    if (!lanes.has(lane)) lanes.set(lane, []);
+    lanes.get(lane).push(group);
+    byKey.set(group.key, group);
+  }
+  const activeKey = workflowActivity()?.kind === "working" ? activeRowKey() : undefined;
+  function connect(previous, next) {
     const sources = previous.cards.map(card => point(card, true));
     const destinations = next.cards.map(card => point(card, false));
     const trunk = (Math.max(...sources.map(([x]) => x)) + Math.min(...destinations.map(([x]) => x))) / 2;
-    const center = (height - 6) / 2;
+    const center = (destinations[0][1] + destinations.at(-1)[1]) / 2;
     const path = new Path2D();
     for (const [x, y] of sources) {
       path.moveTo(x, y);
@@ -208,14 +226,63 @@ function wire() {
     ctx.stroke(path);
     if (next.key === activeKey) animateFlow(path, [...sources, ...destinations, [trunk, center]], dpr);
   }
+  function vertical(row, bottom, offset = 0) {
+    const box = row.getBoundingClientRect();
+    return [(box.left + box.width / 2 - rect.left) / view.scale + offset, ((bottom ? box.bottom : box.top) - rect.top) / view.scale];
+  }
+  function feedback(source, anchor) {
+    if (!source || !anchor || source === anchor) return;
+    const [sx, sy] = vertical(source.row, true);
+    const [tx, ty] = vertical(anchor.cards.length === 1 ? anchor.cards[0] : anchor.row, true, 24);
+    const lane = lanes.get(source.row.dataset.lane);
+    const route = Math.max(ty, ...lane.map(group => vertical(group.row, true)[1])) + 17;
+    ctx.save();
+    ctx.strokeStyle = "#a7541d";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(sx, route);
+    ctx.lineTo(tx, route);
+    ctx.lineTo(tx, ty + 3);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(tx - 4, ty + 8);
+    ctx.lineTo(tx, ty + 3);
+    ctx.lineTo(tx + 4, ty + 8);
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (const groups of lanes.values()) {
+    ctx.strokeStyle = groups[0].key === "input" ? "#a28acb" : "#8755ca";
+    for (let index = 1; index < groups.length; index++) connect(groups[index - 1], groups[index]);
+    const first = groups[0];
+    const anchor = byKey.get(first.row.dataset.fork);
+    if (!anchor) continue;
+    const [ax, ay] = vertical(anchor.cards.length === 1 ? anchor.cards[0] : anchor.row, true);
+    const [bx, by] = vertical(first.row, false);
+    const mid = (ay + by) / 2;
+    const path = new Path2D();
+    path.moveTo(ax, ay);
+    path.bezierCurveTo(ax, mid, bx, mid, bx, by);
+    ctx.stroke(path);
+    if (first.key === activeKey) animateFlow(path, [[ax, ay], [bx, by]], dpr);
+    feedback(byKey.get(first.row.dataset.feedback), anchor);
+  }
+  const pending = rows.querySelector("[data-feedback-target]");
+  if (pending) feedback(byKey.get(pending.dataset.row), byKey.get(pending.dataset.feedbackTarget));
 }
 reducedMotion.addEventListener("change", wire);
-rows.addEventListener("animationend", event => { if (event.animationName === "reveal") wire(); });
+rows.addEventListener("animationend", event => { if (["reveal", "round-reveal"].includes(event.animationName)) wire(); });
+rows.addEventListener("toggle", event => { if (event.target.matches(".agent-details, .agent-budgets")) wire(); }, true);
 new ResizeObserver(wire).observe(graph);
 new ResizeObserver(() => { if (initial) frame(); }).observe(canvas);
 
 canvas.addEventListener("wheel", event => {
-  if (event.target.closest("textarea, .agent-note")) return;
+  if (event.target.closest("textarea, .agent-content, .card-details") && !event.ctrlKey && !event.metaKey) return;
+  const geometry = event.target.closest(".geometry-cards");
+  if (geometry && geometry.scrollHeight > geometry.clientHeight && !event.shiftKey && !event.ctrlKey && !event.metaKey) return;
   event.preventDefault();
   if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
     view.x -= event.deltaX || event.deltaY;
@@ -226,7 +293,7 @@ canvas.addEventListener("wheel", event => {
   zoom(view.scale * Math.exp(-event.deltaY * .0017), event.clientX - rect.left, event.clientY - rect.top);
 }, { passive: false });
 canvas.addEventListener("pointerdown", event => {
-  if (event.button !== 1 && (event.button !== 0 || event.target.closest("button, input, textarea, a, .agent-note") ||
+  if (event.button !== 1 && (event.button !== 0 || event.target.closest("button, input, textarea, a, summary, .agent-content, .card-details") ||
       (event.target.closest(".node") && !space && $("pan").getAttribute("aria-pressed") !== "true"))) return;
   if (event.target.closest(".view-tools")) return;
   event.preventDefault();
@@ -245,7 +312,7 @@ for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) canvas.
   canvas.classList.remove("dragging");
 });
 window.addEventListener("keydown", event => {
-  if (event.code === "Space" && !event.target.closest("input, textarea, button, a") && !$("inspector").open) {
+  if (event.code === "Space" && !event.target.closest("input, textarea, button, a, summary") && !$("inspector").open) {
     space = true;
     event.preventDefault();
   }
@@ -259,7 +326,7 @@ $("pan").onclick = () => {
 $("zoom-in").onclick = () => zoom(view.scale * 1.15);
 $("zoom-out").onclick = () => zoom(view.scale / 1.15);
 $("fit").onclick = () => frame();
-$("follow").onclick = () => locate(rows.querySelector(`[data-row="${state?.phase || "agent"}"] [data-wire]`) || rows.lastElementChild);
+$("follow").onclick = () => locate(savedRows.get(activeRowKey())?.element || rows.lastElementChild);
 
 function ports(card) {
   card.dataset.wire = "";
@@ -288,68 +355,137 @@ function media({ url, sample, kind }, label) {
   } else element.append(icon(kind || "model"));
   return element;
 }
-function tile({ name, subtitle, url, model, sample, kind = "model", empty, detail, onClick, nodeId }) {
-  const card = node("button", `node tile${empty ? " empty" : ""}`);
-  card.type = "button";
-  card.append(media({ url, sample, kind }, name), node("strong", "tile-name", name), node("span", "tile-meta", subtitle));
-  card.onclick = onClick ?? (() => inspect({ title: name, note: detail || subtitle, image: kind === "photo" ? url : undefined, model, sample, nodeId }));
-  return ports(card);
+function previewBadge(evidence) {
+  const label = `打开 3D 预览 · ${evidence.title}`;
+  const launch = button("", () => inspect(evidence), "preview-launch");
+  launch.append(icon("window"));
+  launch.setAttribute("aria-label", label);
+  launch.setAttribute("aria-haspopup", "dialog");
+  launch.title = "打开 3D 预览";
+  return launch;
 }
-function inspect({ title, note, image, model, sample, views = [], files = [], nodeId }) {
-  if (closePreview) closePreview();
-  const version = ++inspectionVersion;
+
+function detailsTrigger(control) {
+  control.classList.add("card-toggle");
+  control.setAttribute("aria-expanded", "false");
+  control.setAttribute("aria-controls", "detail-workflow");
+  return control;
+}
+
+function tile({ name, subtitle, url, model, sample, kind = "model", empty, detail, onClick, nodeId, unavailable, baseline, wired = true, key }) {
+  const card = node("article", `node tile${empty ? " empty" : ""}`);
+  const imageOnly = kind === "photo" && !model && !baseline && !unavailable && Boolean(url || sample);
+  const evidence = { title: name, note: detail || subtitle, image: kind === "photo" ? url : undefined, model, sample, nodeId, unavailable, baseline };
+  const activate = imageOnly ? () => inspect({ title: name, note: subtitle, image: url, imageSample: sample }) :
+    () => openCardDetails({ key }, true);
+  const face = button("", onClick ?? activate, "tile-trigger");
+  face.setAttribute("aria-label", name);
+  face.append(media({ url, sample, kind }, name), node("strong", "tile-name", name), node("span", "tile-meta", subtitle));
+  card.append(face);
+  if (imageOnly) face.setAttribute("aria-haspopup", "dialog");
+  else if (key) {
+    card.dataset.detailKey = key;
+    card.previewEvidence = evidence;
+    detailsTrigger(face);
+  }
+  if (key || imageOnly) {
+    card.addEventListener("click", event => {
+      if (event.target.closest("button, a, .card-details")) return;
+      event.stopPropagation();
+      face.click();
+    });
+  }
+  if (model || sample && kind === "model" || baseline) card.append(previewBadge(evidence));
+  return wired ? ports(card) : card;
+}
+function resetInspectionView() {
+  closePreview?.();
+  closePreview = undefined;
+  return ++inspectionVersion;
+}
+function inspect({ title, note, image, imageSample, model, sample, views = [], nodeId, baseline, delivery }) {
   const dialog = $("inspector");
   const target = $("detail-body");
+  const help = $("preview-help");
   $("detail-title").textContent = title;
   $("detail-note").textContent = note || "";
-  target.replaceChildren();
   const actions = $("detail-actions");
   actions.replaceChildren();
+  let modelPreview;
+  const fit = button("适应模型", () => modelPreview?.fit());
+  const renderCamera = button("回到渲染视角", () => modelPreview?.resetCamera?.());
+  const hasModel = Boolean(model || sample);
+  const resume3D = button(hasModel && baseline ? "查看本轮 3D" : "查看 3D", () => void showModel(hasModel ? undefined : baseline));
+  fit.hidden = true;
+  renderCamera.hidden = true;
+  resume3D.hidden = true;
   if (!dialog.open) dialog.showModal();
   function showImage(url, label = title) {
-    closePreview?.();
-    closePreview = undefined;
+    resetInspectionView();
+    fit.hidden = true;
+    renderCamera.hidden = true;
+    resume3D.hidden = false;
+    help.hidden = true;
+    $("detail-note").textContent = note || "";
     const img = node("img");
     img.src = url;
     img.alt = label;
     target.replaceChildren(img);
   }
-  async function showModel() {
-    target.replaceChildren(node("p", "", "正在加载 3D 预览"));
+  async function showModel(source = { model, sample, nodeId, delivery }) {
+    const version = resetInspectionView();
+    fit.hidden = true;
+    renderCamera.hidden = true;
+    resume3D.hidden = !(hasModel && source === baseline);
+    help.hidden = true;
+    $("detail-note").textContent = source.note || note || "";
+    const viewport = node("div", "preview-viewport");
+    viewport.append(node("p", "", "正在加载 3D 预览"));
+    target.replaceChildren(viewport);
     try {
       const module = await previewModule();
       if (version !== inspectionVersion) return;
-      const dispose = await module.openPreview(target, { model, sample, nodeId });
-      if (version !== inspectionVersion) dispose();
-      else closePreview = dispose;
+      const preview = await module.openPreview(viewport, source);
+      if (version !== inspectionVersion) preview.dispose();
+      else {
+        closePreview = preview.dispose;
+        modelPreview = preview;
+        fit.hidden = false;
+        renderCamera.hidden = !preview.resetCamera;
+        help.hidden = false;
+        viewport.querySelector("canvas")?.focus({ preventScroll: true });
+      }
     } catch {
-      if (version === inspectionVersion) target.replaceChildren(node("p", "", "无法加载 3D 预览"));
+      if (version === inspectionVersion) viewport.replaceChildren(node("p", "", "无法加载 3D 预览"));
     }
   }
-  if (image) showImage(image);
-  else if (model || sample) void showModel();
-  else target.append(node("p", "", note || "此节点尚未生成可预览的产物"));
-  if (model || sample) actions.append(button("查看 3D", showModel));
-  if (image && views.length) actions.append(button("主视图", () => showImage(image)));
+  const primaryImage = image || views.find(view => view.name === "review-main.png")?.url;
+  if (!hasModel && !baseline) {
+    if (primaryImage) showImage(primaryImage);
+    else {
+      resetInspectionView();
+      help.hidden = true;
+      target.replaceChildren(media({ sample: imageSample, kind: "photo" }, title));
+    }
+    return;
+  }
+  void showModel(hasModel ? undefined : baseline);
+  actions.append(fit, renderCamera);
+  if (baseline) {
+    if (hasModel) actions.append(button(`修正前第 ${baseline.iteration} 版`, () => void showModel(baseline)));
+  }
+  if (primaryImage || views.length || hasModel && baseline) actions.append(resume3D);
+  if (primaryImage) actions.append(button(
+    delivery ? "Blender 渲染图" : views.length ? "主视图" : "查看渲染图", () => showImage(primaryImage)));
   const labels = { "review-main.png": "主视图", "review-front.png": "正视图", "review-side.png": "侧视图",
     "review-top.png": "俯视图", "review-perspective.png": "透视图" };
   views.filter(view => view.name !== "review-main.png").forEach(view => {
     const label = labels[view.name] || view.name;
     actions.append(button(label, () => showImage(view.url, label)));
   });
-  files.forEach(file => {
-    const link = node("a", "quiet", `下载 ${file.name.split(".").at(-1).toUpperCase()}`);
-    link.href = file.url;
-    link.download = file.name;
-    actions.append(link);
-  });
 }
 $("close").onclick = () => $("inspector").close();
-$("inspector").addEventListener("close", () => {
-  inspectionVersion++;
-  closePreview?.();
-  closePreview = undefined;
-});
+$("inspector").addEventListener("close", resetInspectionView);
 
 function fileLabel(asset) {
   const format = asset.extension.slice(1).toUpperCase();
@@ -372,7 +508,7 @@ function assetRow() {
     } else {
       const model = asset.extension === ".glb";
       const card = tile({ name: asset.name, subtitle: fileLabel(asset), url: model ? undefined : asset.url, model: model ? asset.url : undefined,
-        sample: asset.sample, kind: model ? "model" : "photo" });
+        sample: asset.sample, kind: model ? "model" : "photo", key: `input:${index}:${asset.url ?? asset.name}` });
       if (!state && !example) {
         const wrap = node("div", "asset-wrap");
         const remove = button("×", () => {
@@ -397,8 +533,25 @@ function hasGlb(stage) {
 function exporting(stage) {
   return startingExport || state?.exportStarting || (stage?.jobKind === "export" && ["queued", "running"].includes(stage.job));
 }
+function rowKey(lane, phase) { return lane === "main" ? phase : `${lane}:${phase}`; }
+function activeLane() { return state?.branchId ?? "main"; }
+function activeRowKey() { return rowKey(activeLane(), state?.phase || "agent"); }
+function laneStages(lane = state?.branchId ?? "main") {
+  return lane === "main" ? state?.stages : state?.branches?.find(branch => branch.id === lane)?.stages;
+}
+function previousStage(lane, phase) {
+  if (lane === "main") return;
+  let parent = state.branches?.find(branch => branch.id === lane)?.sourceBranchId ?? "main";
+  for (;;) {
+    const stage = laneStages(parent)?.[phase];
+    if (stage?.iteration !== undefined && stage.revisionId !== lane) return { lane: parent, stage };
+    if (parent === "main") return;
+    parent = state.branches?.find(branch => branch.id === parent)?.sourceBranchId ?? "main";
+  }
+}
+function selectedStage() { return laneStages()?.[state?.phase]; }
 
-function workflowActivity(stage = state?.stages[state.phase]) {
+function workflowActivity(stage = selectedStage()) {
   if (!state) return undefined;
   if (state.error) return { kind: "failed", text: "连接异常" };
   if (exporting(stage)) return { kind: "working", text: "Blender 正在导出" };
@@ -406,7 +559,7 @@ function workflowActivity(stage = state?.stages[state.phase]) {
   if (stage?.job === "failed") return { kind: "failed", text: "场景操作失败" };
   if (state.permissions?.length) return { kind: "waiting", text: "等待你授权" };
   if (stage?.job === "running") return { kind: "working", text: "Blender 正在生成" };
-  if (stage?.job === "queued") return { kind: "working", text: "Blender 任务排队中" };
+  if (stage?.job === "queued") return { kind: "working", forming: false, text: "Blender 任务排队中" };
   if (stage?.ready && !state.busy) return { kind: "waiting", text: "等待你确认" };
   if (state.status === "connecting") return { kind: "working", text: "正在连接 Agent" };
   if (state.status === "stopped") return { kind: "waiting", text: "已停止" };
@@ -418,7 +571,8 @@ function workflowActivity(stage = state?.stages[state.phase]) {
   if (stage?.purpose === "delivery") {
     return hasGlb(stage) ? { kind: "done", text: "已交付" } : { kind: "waiting", text: "待导出" };
   }
-  return { kind: "waiting", text: state.connected ? "等待你的回复" : "等待继续" };
+  const reply = !example && state.connected;
+  return { kind: "waiting", reply, text: reply ? "等待你的回复" : "等待继续" };
 }
 
 function activityBadge(activity, className = "phase-state") {
@@ -427,23 +581,174 @@ function activityBadge(activity, className = "phase-state") {
   return badge;
 }
 
+function markForming(card, activity) {
+  if (activity?.kind !== "working" || activity.forming === false) return;
+  card.classList.add("forming");
+  // Polling can replace a card. Keep its sweep in phase with the page clock.
+  card.style.setProperty("--forming-offset", `${-(performance.now() % 2400)}ms`);
+}
+
+function agentText(value = "") {
+  const reference = /^(?:第\s*)?(?:(?:\d+|[一二三四五六]+)\s*(?:张(?:图)?|号参考图)|(?:主|辅助)?参考图|原图|附图|图片)$/;
+  return value
+    .replace(/Warning: Codex could not update marketplace[^\n]*(?:\n[ \t]*fatal:[^\n]*)?/g, "")
+    .replace(/^[ \t]*\[[^\]\n]+\]:[ \t]*<?(?:https?:|file:|blob:|data:|\/|\.{1,2}\/)[^\n]*$/gm, "")
+    .replace(/(!?)\[([^\]\n]*)\][ \t]*\([ \t]*((?:\\.|[^()\\\n]|\([^()\n]*\))*)\)?/g, (_, image, label, destination) =>
+      image || reference.test(label.trim()) || /\.(?:png|jpe?g|webp|gif|svg|bmp|heic|avif|tiff?|glb|blend)(?=[?#>\s'\"]|$)/i.test(destination) ? "" : label)
+    .replace(/!\[[^\]\n]*\](?:\[[^\]\n]*\])?/g, "")
+    .replace(/\[([^\]\n]+)\](?:\[[^\]\n]*\])?/g, (match, label) => reference.test(label.trim()) ? "" : match.replace(/\]\[[^\]\n]*\]$/, "]"))
+    .replace(/<\/?(?:img|a)\b[^>]*>/gi, "")
+    .replace(/(?:file:\/\/)?(?:[A-Z]:[\\/]|\/(?:Users|Volumes|home|tmp|private|var|mnt|api|artifacts)\/|(?:\.\/|\.\.\/|~\/)?\.canova\/)[^\n<>`，。；）]*?\.(?:png|jpe?g|webp|gif|svg|bmp|heic|avif|tiff?|glb|blend)(?:\?[^\s)]+)?/gi, "")
+    .replace(/(['"`])(?:file:\/\/)?(?:[A-Z]:[\\/]|\/(?:Users|Volumes|home|tmp|private|var|mnt|api|artifacts)\/)[^'"`\n]*\1/gi, "")
+    .replace(/(?:[A-Z]:[\\/]|\/(?:Users|Volumes|home|tmp|private|var|mnt|api|artifacts)\/)[^\s<>`'"\])，。；）]*/gi, "")
+    .replace(/<?\b(?:https?|file|blob|data):[^\s<>）。，、；！？\]]+>?/gi, "")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/`([^`\n]*)`|\(\s*\)/g, "$1")
+    .replace(/[ \t]+(?:[·|][ \t]*)+(?=$)/gm, "")
+    .replace(/^[ \t·|、，-]+$/gm, "")
+    .trim();
+}
+
+function appendAgentText(parent, text) {
+  let list;
+  for (const line of text.split("\n").map(line => line.trim()).filter(Boolean)) {
+    const item = /^(?:[-*•]|\d+[.)、])\s+(.+)$/.exec(line);
+    const observation = /^([^\s，。；：:！？]{2,12})(?:　+|[：:]\s*)(\S.*)$/.exec(item?.[1] ?? line);
+    if (observation) {
+      list = undefined;
+      const block = node("section", "scene-observation");
+      block.append(node("h4", "", observation[1]), node("p", "", observation[2]));
+      parent.append(block);
+    } else if (item) {
+      if (!list) { list = node("ul"); parent.append(list); }
+      list.append(node("li", "", item[1]));
+    } else {
+      list = undefined;
+      const heading = /^#{1,6}\s+(.+)$/.exec(line);
+      parent.append(node(heading ? "h3" : "p", "", heading?.[1] ?? line));
+    }
+  }
+}
+
+function sceneMap(regions, layout) {
+  const figure = node("figure", "agent-layout");
+  const caption = layout === "reference" ? "主参考图中的布局" : "计划中的主视角构图";
+  const frame = node("div", "scene-map");
+  frame.setAttribute("aria-hidden", "true");
+  const legend = node("div", "scene-map-legend");
+  figure.append(node("figcaption", "", caption), frame, legend);
+  const entries = regions.flatMap(({ box, label, layer, id }) => {
+    const name = agentText(label);
+    if (!name || box?.length !== 4 || !box.every(value => Number.isFinite(value) && value >= 0 && value <= 1)) return [];
+    const [left, top, right, bottom] = box;
+    if (left >= right || top >= bottom) return [];
+    return [{ id, name, layer, left, top, width: right - left, height: bottom - top }];
+  });
+  if (!entries.length) return;
+  const marks = entries.map((entry, index) => {
+    const number = String(index + 1);
+    const box = node("div", "scene-box");
+    box.dataset.layer = entry.layer ?? "subject";
+    for (const property of ["left", "top", "width", "height"]) box.style[property] = `${entry[property] * 100}%`;
+    box.append(node("span", "", number));
+    const key = button("", () => select(entry.id), "scene-key");
+    key.append(node("span", "scene-key-number", number), node("span", "scene-key-label", entry.name));
+    frame.append(box);
+    legend.append(key);
+    return { id: entry.id, box, key };
+  });
+  function select(id) {
+    selectedSceneRegion = id;
+    for (const mark of marks) {
+      mark.box.classList.toggle("selected", mark.id === id);
+      mark.key.setAttribute("aria-pressed", String(mark.id === id));
+    }
+  }
+  select(entries.some(entry => entry.id === selectedSceneRegion) ? selectedSceneRegion : entries[0].id);
+  return figure;
+}
+
+function agentUnderstanding() {
+  const content = node("div", "agent-content");
+  const plan = state.understanding;
+  const summary = agentText(plan?.summary);
+  const note = agentText(state.text || (state.busy && !state.phase ? state.activity : ""));
+  content.append(node("h3", "", "场景理解"));
+  if (summary) appendAgentText(content, summary);
+  const map = plan?.regions?.length && sceneMap(plan.regions, plan.layout);
+  if (map) content.append(map);
+  const objectNames = (plan?.objects ?? (state.stages.geometry?.objects ?? []).map(item => item.label)).map(agentText).filter(Boolean);
+  if (!map && objectNames.length) {
+    const list = node("div", "scene-objects");
+    for (const name of objectNames) list.append(node("span", "scene-object", name));
+    content.append(node("h3", "", "场景对象"), list);
+  }
+  const relations = node("ul", "scene-relations");
+  for (const relation of plan?.relations ?? []) {
+    const names = relation.objects.map(agentText).filter(Boolean);
+    const description = agentText(relation.description);
+    if (names.length < 2 || !description) continue;
+    const item = node("li");
+    const participants = node("div", "relation-objects");
+    for (const name of names) participants.append(node("span", "scene-object", name));
+    item.append(participants, node("p", "", description));
+    relations.append(item);
+  }
+  if (relations.childElementCount) content.append(node("h3", "", "对象关系"), relations);
+  if (note && note !== summary) {
+    if (summary || map || objectNames.length || relations.childElementCount) content.append(node("h3", "", "Agent 回复"));
+    appendAgentText(content, note);
+  } else if (content.childElementCount === 1) content.append(node("p", "", "等待 Agent 提供场景描述"));
+  return content;
+}
+
+function appendAgentReply(actions) {
+  const reply = node("input", "agent-reply");
+  reply.placeholder = "回复 Agent";
+  reply.setAttribute("aria-label", "回复 Agent");
+  const send = () => {
+    const text = reply.value.trim();
+    if (!text || submit.disabled || state.busy) return;
+    submit.disabled = true;
+    reply.blur();
+    void act({ action: "message", text }).finally(() => { submit.disabled = false; });
+  };
+  const submit = button("发送", send, "primary");
+  reply.addEventListener("keydown", event => { if (event.key === "Enter" && !event.isComposing) send(); });
+  actions.append(reply, submit);
+}
+
+function appendPermission(container, actions, permission) {
+  const detail = node("details", "inline-message");
+  detail.append(node("summary", "", permission.title));
+  if (permission.details) detail.append(node("pre", "", permission.details));
+  container.append(detail);
+  for (const option of permission.options) {
+    actions.append(button(option.name, () => void act({ action: "permission", id: permission.id, optionId: option.optionId })));
+  }
+}
+
 function agentRow() {
   const group = node("section", "row");
   const card = node("article", "node agent");
   card.setAttribute("aria-label", "Agent 状态");
-  const title = node("div", "node-head");
-  const name = node("div");
-  name.append(node("h2", "", "Agent"));
+  const disclosure = node("details", "agent-details");
+  const title = node("summary", "node-head");
+  const name = node("span", "stage-label");
+  name.append(node("span", "stage-title", "Agent"));
   const phase = stages[state.phase] || "准备";
-  const currentStage = state.stages[state.phase];
+  const currentStage = selectedStage();
+  const activity = workflowActivity(currentStage);
+  if (state.busy || !state.phase) markForming(card, activity);
   const finished = currentStage?.purpose === "delivery" && hasGlb(currentStage);
   let message = "正在理解任务";
   if (!example && !state.busy && !state.phase) message = "可以回复 Agent";
   if (state.phase) message = `当前阶段 · ${phase}`;
   if (finished) message = "已生成交付产物";
-  name.append(node("p", "", message));
-  title.append(icon("spark", "stamp"), name, activityBadge(workflowActivity(currentStage), "agent-phase"));
-  card.append(title);
+  name.append(node("span", "stage-subtitle", message));
+  title.append(icon("spark", "stamp"), name, activityBadge(activity, "agent-phase"));
+  disclosure.append(title, agentUnderstanding());
+  card.append(disclosure);
   const budget = budgetDisplay(currentStage);
   if (budget) card.append(budget);
   if (state.stageBudgets?.length) {
@@ -456,28 +761,16 @@ function agentRow() {
     }
     card.append(overview);
   }
-  card.append(node("div", "agent-note", state.error || state.text || (state.busy && !state.phase ? state.activity : "")));
+  if (state.error) card.append(node("p", "inline-message", agentText(state.error)));
   const actions = node("div", "action-line");
   if (state.permissions?.length) {
-    const permission = state.permissions[0];
-    const detail = node("details", "inline-message");
-    detail.append(node("summary", "", permission.title));
-    if (permission.details) detail.append(node("pre", "", permission.details));
-    card.append(detail);
-    for (const option of permission.options) {
-      actions.append(button(option.name, () => void act({ action: "permission", id: permission.id, optionId: option.optionId })));
-    }
+    appendPermission(card, actions, state.permissions[0]);
   } else if (state.busy && !example && state.status === "running") {
     actions.append(button("停止 Agent", () => void act({ action: "cancel" })));
   } else if (state.error && !state.sceneId && !state.connected && !state.busy) {
     actions.append(button("重新连接", () => void act({ action: "start" })));
   } else if (!example && state.connected && !finished && !state.busy && !exporting(currentStage)) {
-    const reply = node("input");
-    reply.placeholder = "回复 Agent";
-    reply.setAttribute("aria-label", "回复 Agent");
-    const send = () => { if (reply.value.trim()) void act({ action: "message", text: reply.value }); };
-    reply.addEventListener("keydown", event => { if (event.key === "Enter") send(); });
-    actions.append(reply, button("发送", send, "primary"));
+    appendAgentReply(actions);
   }
   card.append(actions);
   group.append(ports(card));
@@ -508,25 +801,75 @@ function budgetDisplay(stage) {
   return group;
 }
 
-function geometryRow(stage, structuralPreview, activity) {
-  const group = node("section", "row group");
-  const title = node("div", "section-title", "几何");
+function stageHeading(card, glyph, name, subtitle, activity, open, key) {
+  const head = node("div", "node-head");
+  const label = node("div", "stage-label");
+  const heading = node("h2", "stage-title");
+  const trigger = detailsTrigger(button(name, open, "stage-trigger"));
+  heading.append(trigger);
+  label.append(heading, node("span", "stage-subtitle", subtitle));
+  head.append(icon(glyph, "stamp"), label);
+  if (activity) head.append(activityBadge(activity));
+  card.append(head);
+  card.dataset.detailKey = key;
+  card.classList.add("stage-clickable");
+  card.addEventListener("click", event => {
+    if (event.target.closest("[data-detail-key]") === card && !event.target.closest("button, a, input, summary, .card-details")) open();
+  });
+}
+
+function geometryRow(stage, structuralPreview, activity, open, previous, original, key) {
+  const group = node("section", "row");
   const models = stage.objects ?? [];
-  title.append(node("span", "", models.length ? `${models.length} 个对象` : "结构预览"));
-  const cards = node("div", "cards geometry-cards");
-  if (stage.render) cards.append(tile({ name: "结构预览", subtitle: `第 ${stage.iteration} 版`, url: stage.render, model: stage.glb, kind: "photo" }));
+  const visible = models.filter(model => model.progress || model.status !== "planned");
+  const built = models.filter(model => model.status === "built").length;
+  const sceneModel = structuralPreview?.glb;
+  const scenePreview = stage.render || sceneModel;
+  const frame = node("article", `node phase geometry-stage${activity ? " current" : ""}`);
+  frame.setAttribute("aria-label", "几何阶段");
+  frame.style.setProperty("--geometry-columns", Math.min(4, Math.max(2, visible.length + Number(Boolean(scenePreview)))));
+  stageHeading(frame, "model", stages.geometry, models.length ? `已构建 ${built} / ${models.length}` : "场景结构", activity, open, key);
+  markForming(frame, activity);
+  const budget = budgetDisplay(stage);
+  if (budget) frame.append(budget);
+  const cards = node("div", "geometry-cards");
+  const oldCards = new Map([...previous?.querySelectorAll("[data-geometry-id]") ?? []].map(card => [card.dataset.geometryId, card.dataset.lifecycle]));
+  if (scenePreview) cards.append(tile({ name: "结构预览", subtitle: `第 ${structuralPreview?.iteration ?? stage.iteration} 版`,
+    url: stage.render, model: sceneModel, kind: "photo", key: `${key}:structure`, wired: false }));
   const targets = new Map();
-  for (const model of models) {
-    const canPreview = structuralPreview && model.status === "built";
-    const sourceNote = canPreview && structuralPreview.phase === "composition"
-      ? `预览来自第 ${structuralPreview.iteration} 版构图白模` : undefined;
+  const originalPreview = original && geometryPreview(original.stage, laneStages(original.lane)?.composition, false);
+  const originalIds = new Set((original?.stage.objects ?? []).filter(item => item.status === "built").map(item => item.id));
+  for (const model of visible) {
+    const lifecycle = model.progress ?? model.status;
+    const complete = lifecycle === "built" || lifecycle === "generated";
+    const canPreview = sceneModel && model.status === "built" && lifecycle !== "building";
+    const sourceNote = canPreview ? structuralPreview.phase === "composition"
+      ? `预览来自第 ${structuralPreview.iteration} 版构图白模` : `几何第 ${structuralPreview.iteration} 版` : undefined;
     const card = tile({
-      name: model.label, subtitle: objects[model.status] || model.status,
+      name: model.label, subtitle: objects[lifecycle] ?? lifecycle, wired: false, key: `${key}:object:${model.id}`,
       detail: [model.description, sourceNote].filter(Boolean).join(" · "),
-      model: canPreview ? structuralPreview.glb : undefined,
+      model: canPreview ? sceneModel : undefined,
       nodeId: canPreview ? model.id : undefined,
+      baseline: originalPreview?.glb && originalIds.has(model.id) ? {
+        model: originalPreview.glb, nodeId: model.id, iteration: originalPreview.iteration,
+        note: `修正前 · 第 ${originalPreview.iteration} 版`,
+      } : undefined,
+      unavailable: lifecycle === "building" ? "资产正在生成，3D 预览尚未就绪" : "此资产的 3D 预览尚未就绪",
       sample: model.sample, ...(model.url ? { url: model.url, kind: "photo" } : {}),
     });
+    card.classList.add("geometry-object");
+    card.dataset.geometryId = model.id;
+    card.dataset.lifecycle = lifecycle;
+    if (lifecycle === "building") {
+      card.setAttribute("aria-busy", "true");
+      if (!oldCards.has(model.id)) card.classList.add("geometry-entering");
+    }
+    if (complete) {
+      const mark = node("span", "geometry-complete", "✓");
+      mark.setAttribute("aria-hidden", "true");
+      card.append(mark);
+      if (previous && oldCards.get(model.id) !== lifecycle) card.classList.add("geometry-settled");
+    }
     if (canPreview) {
       const display = card.querySelector(".media");
       display.title = sourceNote || `第 ${structuralPreview.iteration} 版几何预览`;
@@ -546,55 +889,115 @@ function geometryRow(stage, structuralPreview, activity) {
         display.replaceChildren(image);
       }
     }).catch(() => {});
-  if (!cards.children.length) cards.append(tile({ name: "正在构建几何", subtitle: "等待首个结构产物" }));
-  group.append(title);
-  if (activity && !stage.ready) group.append(activityBadge(activity));
-  const budget = budgetDisplay(stage);
-  if (budget) {
-    const summary = node("div", "geometry-budget");
-    summary.append(budget);
-    group.append(summary);
-  }
-  group.append(cards);
-  if (stage.ready && state.phase === stage.phase) {
-    const reviewCard = stageRow(stage, activity).firstElementChild;
-    reviewCard.removeAttribute("data-wire");
-    reviewCard.querySelectorAll(".port-in, .port").forEach(port => port.remove());
-    group.append(reviewCard);
-  }
+  if (cards.children.length) {
+    frame.append(cards);
+    const scrollTop = previous?.querySelector(".geometry-cards")?.scrollTop;
+    if (scrollTop) requestAnimationFrame(() => { cards.scrollTop = scrollTop; });
+  } else frame.append(node("p", "geometry-empty", "等待首个资产开始生成"));
+  group.append(ports(frame));
   return group;
 }
 const sampleLabel = {
   geometry: "场景结构", composition: "白模场景", materials: "材质预览", materials_base: "材质预览",
   lighting: "灯光预览", lighting_base: "灯光预览", appearance: "外观预览", final: "交付预览",
 };
-function stageRow(stage, activity) {
+const phaseDescription = {
+  geometry: "构建场景中的物体和结构。",
+  composition: "审阅镜头取景、物体摆位和遮挡关系。",
+  materials: "检查物体的材质和表面细节。",
+  materials_base: "为物体建立基础材质。",
+  lighting: "检查场景光线和阴影。",
+  lighting_base: "建立场景的主光、环境光和发光表面。",
+  appearance: "结合场景渲染调整材质和灯光。",
+  final: "查看交付预览和可下载的场景文件。",
+  planning_patch: "审阅回溯修订所需的规划变更。",
+};
+function stageEvidence(stage, structure) {
+  return { title: stages[stage.phase], note: stage.iteration === undefined ? undefined : `第 ${stage.iteration} 版`,
+    image: stage.render, model: structure?.glb ?? stage.glb, sample: stage.sample, views: stage.views, files: stage.files,
+    delivery: stage.phase === "final" && stage.purpose === "delivery" && stage.glb ?
+      { iteration: stage.iteration, assets: stage.previewAssets } : undefined };
+}
+
+function stageRow(stage, activity, open, key) {
   const { phase } = stage;
   const group = node("section", "row");
-  const card = node("article", `node phase${state.phase === phase ? " current" : ""}`);
-  const head = node("div", "node-head");
-  const text = node("div");
+  const card = node("article", `node phase${activity ? " current" : ""}`);
   const hasPreview = stage.render || stage.glb || stage.sample;
-  text.append(node("h2", "", stages[phase]), node("p", "", hasPreview
-    ? `${sampleLabel[phase]} · 第 ${stage.iteration} 版` : "预览生成后将在这里显示"));
-  const badge = activityBadge(activity ?? { kind: "done", text: "已完成" });
-  head.append(icon(phase === "composition" ? "model" : "photo", "stamp"), text, badge);
-  if (activity?.kind === "working") card.classList.add("working");
-  card.append(head);
+  const subtitle = hasPreview ? `${sampleLabel[phase]} · 第 ${stage.iteration} 版` :
+    phase === "planning_patch" ? "审阅规划补丁" : "预览生成后将在这里显示";
+  stageHeading(card, phase === "composition" ? "model" : "photo", stages[phase], subtitle,
+    activity ?? { kind: "done", text: "已完成" }, open, key);
+  markForming(card, activity);
   if (phase !== "geometry") {
     const budget = budgetDisplay(stage);
     if (budget) card.append(budget);
   }
   if (hasPreview) {
-    const preview = node("button", "media-button");
-    preview.type = "button";
+    const mediaFrame = node("div", "card-preview");
+    const preview = detailsTrigger(button("", open, "media-button"));
     preview.setAttribute("aria-label", `查看${sampleLabel[phase]}`);
     preview.append(media({ url: stage.render, sample: stage.sample, kind: "photo" }, sampleLabel[phase]));
-    preview.onclick = () => inspect({ title: sampleLabel[phase], note: `${stages[phase]} · 第 ${stage.iteration} 版`,
-      image: stage.render, model: stage.glb, sample: stage.sample, views: stage.views, files: stage.files });
-    card.append(preview);
+    mediaFrame.append(preview);
+    if (stage.glb || stage.sample) mediaFrame.append(previewBadge(stageEvidence(stage)));
+    card.append(mediaFrame);
   }
-  if (phase === state.phase && stage.purpose === "delivery" && !hasGlb(stage) && !exporting(stage)) {
+  group.append(ports(card));
+  return group;
+}
+
+function plainReviewRemark(evidence = "") {
+  return agentText(evidence)
+    .replace(/(?:\s*\(fix:[^)]*\))/gi, "")
+    .replace(/(?:高机位|俯视)复核(.+?)的可见框，[^。！？]*?达到(?:辅助)?容差/g, "$1在这个角度的位置和大小已接近参考图")
+    .replace(/(.*?)(?:的)?轮廓误差比第\s*(\d+)\s*轮增加/g, "$1的形状比第 $2 版更偏离参考图")
+    .replace(/仍有已告知的轮廓差异/g, "的形状和参考图还有差别")
+    .replace(/仍有既有差异/g, "和参考图仍有差别")
+    .replace(/(?:达到(?:辅助)?容差|达标)/g, "已接近参考图")
+    .replace(/仍超出容差/g, "和参考图还有差别")
+    .replace(/边界更接近参考(?!图)/g, "露出的部分更接近参考图")
+    .replace(/主参考(?!图)/g, "主参考图");
+}
+
+function reviewSummary(stage) {
+  const { decision } = stage;
+  const issues = decision.checkpointIssues?.length ? decision.checkpointIssues : decision.issues ?? [];
+  if (!issues.length) return {};
+  const summary = node("section", "review-summary");
+  if (stage.iteration !== undefined && decision.reviewedIteration !== undefined && stage.iteration !== decision.reviewedIteration) {
+    summary.append(node("p", "review-version", `当前显示第 ${stage.iteration} 版。最近一次审阅的是第 ${decision.reviewedIteration} 版。`));
+  }
+  const readable = ({ evidence, id }) => evidence && !/\b(?:Measured error|Visual score|failed)\b|\b[\w-]+-mask\b|(?:^|[^\w])\.\d+\s*→|\/(?:Users|home)\//i.test(evidence) &&
+    !id.startsWith("reference_check:");
+  const views = issues.filter(issue => issue.id.startsWith("reference_view:") && readable(issue));
+  if (views.length) {
+    const list = node("dl", "review-views");
+    for (const issue of views) {
+      list.append(node("dt", "", referenceLabel(issue.id.split(":")[1])), node("dd", "", plainReviewRemark(issue.evidence)));
+    }
+    summary.append(list);
+  } else {
+    const findings = [...new Set(issues.filter(issue => !issue.id.startsWith("regression:") && readable(issue))
+      .map(issue => plainReviewRemark(issue.evidence)))].filter(Boolean).slice(0, 3);
+    if (findings.length) {
+      const list = node("ul", "review-findings");
+      findings.forEach(finding => list.append(node("li", "", finding)));
+      summary.append(list);
+    } else summary.append(node("p", "", "这一版和参考图还有差别。请查看预览，确认是否需要再调整。"));
+  }
+  const setback = issues.find(issue => issue.id.startsWith("regression:") && readable(issue) && /轮廓误差比第\s*\d+\s*轮增加/.test(issue.evidence));
+  if (setback) summary.append(node("p", "review-note", plainReviewRemark(setback.evidence)));
+  const records = node("details", "review-records");
+  records.dataset.review = decision.reviewId ?? String(decision.reviewedIteration);
+  records.append(node("summary", "", "查看技术检查记录"));
+  const list = node("ul");
+  for (const issue of issues) list.append(node("li", "", issue.evidence || issue.id));
+  records.append(list);
+  return { summary, records };
+}
+
+function appendStageActions(card, stage, activity) {
+  if (activity && stage.purpose === "delivery" && !hasGlb(stage) && !exporting(stage)) {
     const issue = exportMessage || (stage.exportIssue === "disk_full" ? "上次导出时磁盘空间不足。释放空间后可继续导出。" :
       stage.exportIssue === "failed" ? "上次导出未完成，可以从已审阅的版本继续。" : "");
     if (issue) card.append(node("p", "inline-message", issue));
@@ -602,20 +1005,15 @@ function stageRow(stage, activity) {
     card.append(node("p", "inline-message", "场景操作失败，等待 Agent 检查。"));
   }
   const actions = node("div", "action-line");
-  if (stage.ready && state.phase === phase) {
-    if (stage.decision?.issues?.length) {
-      const summary = node("details", "inline-message");
-      summary.append(node("summary", "", "查看待解决项"));
-      const list = node("ul");
-      const carried = stage.decision.checkpointIssues || stage.decision.issues;
-      if (stage.iteration !== stage.decision.reviewedIteration) {
-        summary.append(node("p", "", `当前展示第 ${stage.iteration} 版，最近一次审阅为第 ${stage.decision.reviewedIteration} 版。`));
-      }
-      carried.forEach(issue => list.append(node("li", "", issue.evidence || issue.id)));
-      summary.append(list);
-      card.append(summary);
+  let records;
+  if (activity?.reply) appendAgentReply(actions);
+  if (stage.ready && activity) {
+    if (stage.decision) {
+      const explanation = reviewSummary(stage);
+      if (explanation.summary) card.append(explanation.summary);
+      records = explanation.records;
     }
-    const confirm = button(stage.decision ? "接受差异并继续" : "确认构图", () => void review(stage, true), "primary");
+    const confirm = button(stage.decision ? "保留这版并继续" : "确认构图", () => void review(stage, true), "primary");
     const reviewLocked = state.status === "recovered" && !state.connected;
     confirm.disabled = state.busy || reviewLocked;
     const modify = button("要求修改", () => showFeedback(actions, stage));
@@ -637,22 +1035,13 @@ function stageRow(stage, activity) {
       }, "primary"));
     } else actions.append(modify, confirm);
   }
-  if (stage.files?.length) {
-    stage.files.forEach(file => {
-      const link = node("a", "quiet", `下载 ${file.name.split(".").at(-1).toUpperCase()}`);
-      link.href = file.url;
-      link.download = file.name;
-      actions.append(link);
-    });
-  }
-  if (!example && stage.purpose === "delivery" && phase === state.phase && !hasGlb(stage)) {
+  if (!example && stage.purpose === "delivery" && activity && !hasGlb(stage)) {
     const resume = button(exporting(stage) ? "正在导出" : "继续导出", () => void retryExport(stage), "primary");
     resume.disabled = Boolean(state.busy || startingExport || exporting(stage) || ["queued", "running"].includes(stage.job));
     actions.append(resume);
   }
-  card.append(actions);
-  group.append(ports(card));
-  return group;
+  if (actions.childElementCount) card.append(actions);
+  if (records) card.append(records);
 }
 
 function showFeedback(actions, stage) {
@@ -661,7 +1050,7 @@ function showFeedback(actions, stage) {
   const field = node("input");
   field.required = true;
   field.maxLength = 4000;
-  field.placeholder = "例如，把木屋往左移一些";
+  field.placeholder = "例如，从主参考图看，把右侧的物体往左移一点";
   const fieldLabel = node("label", "", "修改要求");
   fieldLabel.append(field);
   form.append(fieldLabel);
@@ -704,43 +1093,618 @@ function syncRow(key, data, create) {
   const entry = savedRows.get(key);
   if (entry?.signature === signature) return entry.element;
   if (entry?.element.contains(document.activeElement) && document.activeElement.matches("input, textarea")) return entry.element;
-  const element = create();
+  const element = create(entry?.element);
+  for (const disclosure of element.querySelectorAll(".agent-details, .agent-budgets")) {
+    const previous = entry?.element.querySelector(`.${disclosure.className}`);
+    disclosure.open = Boolean(previous?.open);
+    const scrollTop = previous?.lastElementChild.scrollTop;
+    if (scrollTop) requestAnimationFrame(() => { disclosure.lastElementChild.scrollTop = scrollTop; });
+    if (previous?.firstElementChild === document.activeElement) {
+      requestAnimationFrame(() => { if (document.activeElement === document.body) disclosure.firstElementChild.focus({ preventScroll: true }); });
+    }
+  }
   element.dataset.row = key;
   if (!entry) element.classList.add("new-node");
   savedRows.set(key, { signature, element });
   return element;
 }
+
+const heatmapTitle = "热力图差异对比";
+const heatmapDescription = "从左到右依次是参考图、场景渲染和差异热力图。红色表示亮度或高光差异，绿色表示细节缺失，蓝色表示暗部或饱和度差异。";
+const gapLayers = { plan_asset: "资产规划", macro_geometry: "几何", macro_composition: "构图", macro_structure: "场景结构",
+  elastic_detail_medium: "局部细节", surface_material: "材质", lighting_tone: "灯光与色调" };
+const hotspotReasons = { missing_highlight: "高光不足", excess_highlight: "高光过强", low_contrast: "对比度偏低",
+  washed_dark_floor: "暗部泛灰", crushed_shadows: "暗部压黑", low_detail: "细节不足",
+  color_drift: "颜色偏差", structure_drift: "图像结构差异", tone_drift: "色调差异" };
+const referenceLabel = key => key === "reference" ? "主参考图" : `参考图 ${key.split("-").at(-1)}`;
+function heatmapRefs(stage) {
+  return Object.entries(stage.comparison?.views ?? {}).sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }));
+}
+
+function comparisonEvidence(stage, branch) {
+  if (!branch) return stage;
+  const evidence = branch.evidence;
+  const sameVersion = stage.comparison?.iteration === branch.sourceIteration ? stage.comparison : undefined;
+  const history = evidence?.comparison;
+  return {
+    comparison: sameVersion || history ? { iteration: branch.sourceIteration,
+      views: { ...sameVersion?.views, ...history?.views }, hotspots: { ...sameVersion?.hotspots, ...history?.hotspots } } : undefined,
+    differences: evidence?.differences ?? (stage.differences?.iteration === branch.sourceIteration ? stage.differences : undefined),
+  };
+}
+
+function appendDifferences(panel, stage, recommendation) {
+  const differences = stage.differences;
+  const gaps = differences?.gaps ?? [];
+  const measurements = differences?.measurements ?? [];
+  if (gaps.length || measurements.length) {
+    const findings = node("section", "difference-details");
+    findings.append(node("h3", "", stage.comparison && stage.comparison.iteration !== differences.iteration ?
+      `第 ${differences.iteration} 版的审阅发现` : "审阅发现"));
+    if (gaps.length) {
+      const list = node("ul", "difference-findings");
+      for (const gap of [...gaps.filter(item => item.selected), ...gaps.filter(item => !item.selected)]) {
+        const item = node("li", gap.selected ? "in-scope" : "");
+        const meta = [gap.reference && referenceLabel(gap.reference), gapLayers[gap.layer],
+          { blocker: "阻断", major: "主要差异", minor: "轻微差异" }[gap.severity],
+          gap.selected ? "本轮涉及" : recommendation?.gapIds?.includes(gap.id) && "建议修正"].filter(Boolean);
+        item.append(node("span", "difference-meta", meta.join(" · ")), node("p", "", agentText(gap.observation)));
+        if (gap.scope?.length) item.append(node("p", "difference-meta", gap.scope.join("、")));
+        if (gap.correction) item.append(node("p", "difference-meta", `建议修正：${agentText(gap.correction)}`));
+        list.append(item);
+      }
+      findings.append(list);
+    }
+    if (measurements.length) {
+      const checks = node("details", "difference-checks");
+      checks.open = true;
+      checks.append(node("summary", "", `授权范围内的投影检查（${measurements.length} 项未通过）`));
+      const list = node("ul");
+      for (const check of measurements) {
+        const kind = { silhouette: "可见轮廓偏差", box: "画面位置或范围偏差" }[check.kind] ?? "投影偏差";
+        const context = Number.isFinite(check.iou) ? `，与参考轮廓重合 ${(check.iou * 100).toFixed(1)}%` :
+          Number.isFinite(check.maxError) && Number.isFinite(check.tolerance) ?
+            `，最大边界偏移 ${(check.maxError * 100).toFixed(1)}%（容差 ${(check.tolerance * 100).toFixed(1)}%）` : "";
+        list.append(node("li", "", `${check.reference ? referenceLabel(check.reference) + " · " : ""}${check.label}${kind}${context}`));
+      }
+      checks.append(list);
+      findings.append(checks);
+    }
+    panel.append(findings);
+  }
+  const hotspots = { ...(stage.comparison?.iteration === differences?.iteration ? differences?.hotspots : undefined), ...stage.comparison?.hotspots };
+  const views = heatmapRefs(stage).filter(([reference]) => hotspots[reference]?.length);
+  if (!views.length) return;
+  const section = node("details", "difference-hotspots");
+  section.open = true;
+  section.append(node("summary", "", "热力图热点"));
+  const groups = node("div", "hotspot-views");
+  for (const [reference] of views) {
+    const group = node("section");
+    const list = node("ul");
+    group.append(node("h4", "", referenceLabel(reference)), list);
+    for (const [index, spot] of hotspots[reference].entries()) {
+      const label = node("li", "", hotspotReasons[spot.reason] ?? "局部图像差异");
+      label.dataset.hotspot = String(index);
+      list.append(label);
+    }
+    groups.append(group);
+  }
+  section.append(groups);
+  panel.append(section);
+}
+
+function geometryPreview(stage, composition, current) {
+  if (stage.glb) return stage;
+  if (!current && composition?.glb && composition.iteration >= stage.iteration && composition.revisionId === stage.revisionId) return composition;
+}
+
+function detailTriggers(card) {
+  return [...card.querySelectorAll(".card-toggle")].filter(control => control.closest("[data-detail-key]") === card);
+}
+
+function openCardDetails(descriptor, toggle = false) {
+  if (toggle && expandedCard?.key === descriptor.key) {
+    expandedCard = undefined;
+    syncCardDetails();
+    return;
+  }
+  expandedCard = descriptor;
+  syncCardDetails();
+  requestAnimationFrame(() => {
+    if (expandedCard !== descriptor || detailPanel.hidden) return;
+    const viewport = canvas.getBoundingClientRect();
+    const card = detailPanel.parentElement;
+    if (view.scale < .72) {
+      const top = card.getBoundingClientRect();
+      zoom(.8, top.left + top.width / 2 - viewport.left, top.top - viewport.top);
+    }
+    const geometry = card.closest(".geometry-cards");
+    if (geometry) {
+      const box = detailPanel.getBoundingClientRect();
+      const bounds = geometry.getBoundingClientRect();
+      geometry.scrollTop += Math.max(0, box.top + Math.min(box.height, bounds.height - 45) - bounds.bottom + 6) / view.scale;
+    }
+    if (!toggle) locate(card);
+    const box = detailPanel.getBoundingClientRect();
+    const right = Math.min(box.right, box.left + (viewport.width - 32));
+    view.x += box.left < viewport.left + 16 ? viewport.left + 16 - box.left :
+      Math.min(0, viewport.right - 16 - right);
+    view.y += Math.min(0, viewport.bottom - 73 - box.top - Math.min(box.height, viewport.height - 120));
+    updateView();
+    wire();
+  });
+}
+
+function syncCardDetails() {
+  const former = detailPanel.parentElement;
+  const card = expandedCard && rows.querySelector(`[data-detail-key="${CSS.escape(expandedCard.key)}"]`);
+  const lane = card?.closest("[data-row]").style.gridRowStart;
+  const laneRows = lane ? [...(lane === "1" ? [composer] : []), ...[...rows.children].filter(row => row.style.gridRowStart === lane)] : [];
+  const realign = former !== card || !detailPanel.contains(document.activeElement) &&
+    (alignedRows.length !== laneRows.length || alignedRows.some((row, index) => row !== laneRows[index]));
+  const scrollTop = realign && former === card ? detailPanel.scrollTop : 0;
+  if (realign) {
+    for (const row of alignedRows) {
+      row.classList.remove("align-expanded-lane");
+      row.style.removeProperty("--lane-offset");
+    }
+    alignedRows = [];
+    detailPanel.hidden = true;
+  }
+  if (former !== card && former?.matches("[data-detail-key]")) {
+    former.classList.remove("details-open");
+    former.style.removeProperty("--port-top");
+    detailTriggers(former).forEach(control => control.setAttribute("aria-expanded", "false"));
+  }
+  if (!card) {
+    expandedCard = undefined;
+    detailPanel.hidden = true;
+    detailPanel.replaceChildren();
+    if (former !== document.body) document.body.append(detailPanel);
+    return;
+  }
+  if (realign) {
+    alignedRows = laneRows;
+    const laneHeight = Math.max(...alignedRows.map(row => row.offsetHeight));
+    for (const row of alignedRows) {
+      row.style.setProperty("--lane-offset", `${(laneHeight - row.offsetHeight) / 2}px`);
+      row.classList.add("align-expanded-lane");
+    }
+  }
+  if (former !== card) {
+    card.append(detailPanel);
+    card.classList.add("details-open");
+    detailTriggers(card).forEach(control => control.setAttribute("aria-expanded", "true"));
+  }
+  detailPanel.hidden = false;
+  if (realign) detailPanel.scrollTop = scrollTop;
+  if (expandedCard.phase) syncWorkflowDetails();
+  else if (expandedCard.tile !== card.previewEvidence) {
+    expandedCard.tile = card.previewEvidence;
+    detailPanel.replaceChildren();
+    const evidence = card.previewEvidence;
+    if (evidence.note) detailPanel.append(node("p", "", evidence.note));
+    appendInlineEvidence(detailPanel, evidence, true);
+  }
+  card.style.setProperty("--port-top", `${(detailPanel.offsetTop - 10) / 2}px`);
+}
+
+function appendInlineEvidence(panel, evidence, showImage) {
+  const selected = expandedCard.image;
+  const primary = evidence.image || evidence.views?.find(view => view.name === "review-main.png")?.url;
+  const label = evidence.primaryLabel ?? (evidence.delivery ? "Blender 渲染图" : "查看渲染图");
+  const choices = [...(primary ? [{ url: primary, name: label }] : []),
+    ...(evidence.views ?? []).filter(view => view.name !== "review-main.png")];
+  const labels = { "review-front.png": "正视图", "review-side.png": "侧视图",
+    "review-top.png": "俯视图", "review-perspective.png": "透视图" };
+  const current = choices.find(choice => choice.name === selected) ?? (showImage ? choices[0] : undefined);
+  if (current) {
+    const image = node("img", "inline-evidence-image");
+    image.src = current.url;
+    image.alt = current === choices[0] ? evidence.title : labels[current.name] ?? current.name;
+    panel.append(image);
+  } else if (evidence.unavailable && !evidence.model && !evidence.sample) {
+    panel.append(node("p", "difference-meta", evidence.unavailable));
+  }
+  const actions = node("div", "inline-evidence-actions");
+  if (choices.length > 1 || choices.length && !showImage) {
+    for (const choice of choices) {
+      const toggle = button(labels[choice.name] ?? choice.name, () => {
+        expandedCard.image = choice.name;
+        expandedCard.detailKey = undefined;
+        syncCardDetails();
+        detailPanel.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+      });
+      toggle.setAttribute("aria-pressed", String(choice === current));
+      actions.append(toggle);
+    }
+  }
+  for (const file of evidence.files ?? []) {
+    const link = node("a", "quiet", `下载 ${file.name.split(".").at(-1).toUpperCase()}`);
+    link.href = file.url;
+    link.download = file.name;
+    actions.append(link);
+  }
+  if (actions.childElementCount) panel.append(actions);
+}
+
+function openWorkflowDetails({ lane, phase, description, comparison, evidenceId, key }, toggle = false) {
+  if (lane !== activeLane() && !expandedHistory.has(lane)) {
+    expandedHistory.add(lane);
+    render();
+  }
+  const source = evidenceId && [...rows.children].find(row => row.dataset.evidenceId === evidenceId)?.dataset.row;
+  openCardDetails({ lane, phase, description, comparison, evidenceId,
+    key: key ?? source ?? rowKey(lane, comparison ? `${phase}-comparison` : phase) }, toggle);
+}
+
+function syncWorkflowDetails() {
+  if (!state) return;
+  const panel = detailPanel;
+  if (panel.contains(document.activeElement) && document.activeElement.matches("input, textarea")) return;
+  const { lane, phase, description, comparison, evidenceId } = expandedCard;
+  const evidenceBranch = state.branches?.find(branch => branch.id === evidenceId);
+  const revision = state.branches?.find(branch => branch.id === lane && branch.targetPhase === phase && branch.sourcePhase !== phase);
+  const items = laneStages(lane);
+  const stage = items?.[phase] ?? { phase };
+  const active = rowKey(lane, phase) === activeRowKey();
+  const activity = active ? workflowActivity(stage) : undefined;
+  let evidence;
+  const review = comparison && comparisonEvidence(stage, evidenceBranch);
+  if (comparison) {
+    const [[, image] = [], ...auxiliary] = heatmapRefs(review);
+    const iteration = evidenceBranch?.sourceIteration ?? review.comparison?.iteration;
+    evidence = { title: evidenceBranch && !image ? "回溯依据" : heatmapTitle,
+      note: iteration === undefined ? undefined : `${stages[phase]}第 ${iteration} 版`, image, primaryLabel: "主参考图",
+      unavailable: !image ? (evidenceBranch?.evidence ? "此版本未保存热力图" :
+        evidenceBranch ? "热力图暂未加载" : "等待热力图生成") : undefined,
+      views: auxiliary.map(([reference, url]) => ({ name: referenceLabel(reference), url })) };
+  } else {
+    const structure = phase === "geometry" ? geometryPreview(stage, items?.composition, active) : undefined;
+    evidence = stageEvidence(stage, structure);
+  }
+  const answer = active ? agentText(state.text) : "";
+  const permission = active ? state.permissions?.[0] : undefined;
+  const prior = previousStage(lane, phase);
+  const detailKey = JSON.stringify({ stage, activity, answer, permission, prior, evidenceBranch, revision: revision?.id,
+    busy: active && state.busy, connected: state.connected, exportMessage });
+  if (expandedCard.detailKey === detailKey) return;
+  expandedCard.detailKey = detailKey;
+  const previousRecords = panel.querySelector(".review-records[open][data-review]");
+  panel.replaceChildren();
+  const head = node("div", "workflow-detail-head");
+  head.append(node("h3", "", comparison ? "对比详情" : "阶段详情"));
+  if (activity && comparison && !evidenceBranch) head.append(activityBadge(activity));
+  panel.append(head);
+  if (evidence.note && (comparison || phase === "geometry")) panel.append(node("p", "difference-meta", evidence.note));
+  appendInlineEvidence(panel, evidence, comparison);
+  if (evidenceBranch) {
+    const authorization = node("section", "revision-evidence");
+    authorization.append(node("h3", "", `本轮回溯到${stages[evidenceBranch.targetPhase]}`));
+    if (evidenceBranch.reason) authorization.append(node("p", "", agentText(evidenceBranch.reason)));
+    if (evidenceBranch.evidence?.scope?.length) authorization.append(node("p", "difference-meta", `授权范围：${evidenceBranch.evidence.scope.join("、")}`));
+    if (evidenceBranch.evidence?.allowCameraEdit) authorization.append(node("p", "difference-meta", "包含相机调整"));
+    panel.append(authorization);
+  }
+  if (comparison) {
+    if (evidence.image) panel.append(node("p", "difference-meta", heatmapDescription));
+    appendDifferences(panel, review, evidenceBranch ? undefined : stage.recommendation);
+  } else panel.append(node("p", "", phaseDescription[phase]));
+  if (description) for (const line of description) panel.append(node("p", "", line));
+  if (revision) panel.append(button("查看回溯依据", () =>
+    openWorkflowDetails({ lane: revision.sourceBranchId ?? "main", phase: revision.sourcePhase, comparison: true, evidenceId: revision.id })));
+  if (prior) {
+    const baseline = node("div", "workflow-baseline");
+    baseline.append(button(`查看修正前第 ${prior.stage.iteration} 版`, () => openWorkflowDetails({ lane: prior.lane, phase })));
+    panel.append(baseline);
+  }
+  let messageBody;
+  if (answer && !evidenceBranch) {
+    const message = node("section", "workflow-message");
+    messageBody = node("div", "workflow-message-body");
+    appendAgentText(messageBody, answer);
+    message.append(node("h3", "", "Agent 消息"), messageBody);
+    if (stage.ready && stage.decision && !comparison && !activity?.reply) {
+      const more = node("details", "review-records");
+      more.append(node("summary", "", "查看 Agent 原文"), messageBody);
+      messageBody = undefined;
+      panel.append(more);
+    } else panel.append(message);
+  }
+  const controls = node("section", "workflow-controls");
+  if (evidenceBranch) return;
+  if (permission) {
+    const actions = node("div", "action-line");
+    appendPermission(controls, actions, permission);
+    controls.append(actions);
+  } else if (comparison) appendBackpropDetails(controls, stage, active);
+  else appendStageActions(controls, stage, activity);
+  if (controls.childElementCount) {
+    const awaitingReview = !comparison && active && stage.ready && stage.decision && !permission;
+    controls.prepend(node("h3", "", comparison ? "回溯建议" : awaitingReview ? "确认这一版" : activity?.reply ? "回复 Agent" : "人工操作"));
+    if (awaitingReview) {
+      const records = controls.querySelector(".review-records");
+      if (records && previousRecords?.dataset.review === records.dataset.review) records.open = true;
+      panel.insertBefore(controls, panel.querySelector(".review-records"));
+    } else panel.append(controls);
+  }
+  if (messageBody && activity?.reply) messageBody.scrollTop = messageBody.scrollHeight;
+}
+
+function heatmapRow(stage, open, branch, key) {
+  const group = node("section", "row");
+  const card = node("article", "node phase comparison");
+  const review = comparisonEvidence(stage, branch);
+  const [[, image] = []] = heatmapRefs(review);
+  const title = branch && !image ? "回溯依据" : heatmapTitle;
+  const iteration = branch?.sourceIteration ?? review.comparison?.iteration;
+  const subtitle = iteration === undefined ? "等待热力图生成" : `第 ${iteration} 版 · ${image ? "参考图 / 渲染 / 热力图" : "审阅记录"}`;
+  stageHeading(card, "photo", title, subtitle, undefined, open, key);
+  if (image) {
+    const preview = detailsTrigger(button("", open, "media-button"));
+    preview.append(media({ url: image, kind: "photo" }, "三栏对比：参考图、场景渲染和差异热力图"));
+    preview.setAttribute("aria-label", `查看${heatmapTitle}`);
+    card.append(preview);
+  }
+  if (branch) card.append(node("p", "backprop-target", `已回溯到${stages[branch.targetPhase]}`));
+  else if (stage.recommendation) card.append(node("p", "backprop-target", `建议回溯到${stages[stage.recommendation.targetPhase]}`));
+  group.append(ports(card));
+  return group;
+}
+
+function appendBackpropDetails(card, stage, active) {
+  const { comparison, recommendation } = stage;
+  if (recommendation) {
+    const target = stages[recommendation.targetPhase];
+    card.append(node("p", "backprop-target", `建议回溯到${target}`));
+    if (comparison && recommendation.reviewedIteration !== undefined && recommendation.reviewedIteration !== comparison.iteration) {
+      card.append(node("p", "backprop-reason", `回溯建议来自第 ${recommendation.reviewedIteration} 版审阅`));
+    }
+    card.append(node("p", "backprop-reason", recommendation.reason));
+    if (recommendation.scope?.length) card.append(node("p", "backprop-reason", `涉及 ${recommendation.scope.join("、")}`));
+    if (recommendation.allowCameraEdit) card.append(node("p", "backprop-reason", "包含相机调整"));
+    if (!recommendation.remainingHops) card.append(node("p", "backprop-reason", "回溯次数已用完"));
+    if (active && recommendation.actionable && state.connected) {
+      const form = node("form", "backprop-form");
+      const rounds = node("input");
+      Object.assign(rounds, { type: "number", min: 1, max: 8, required: true, value: 1 });
+      const label = node("label", "round-input", "修订轮数");
+      label.append(rounds);
+      const submit = node("button", "primary", `授权回溯到${target}`);
+      submit.disabled = state.busy;
+      form.append(label, submit);
+      form.onsubmit = event => {
+        event.preventDefault();
+        if (submit.disabled) return;
+        submit.disabled = true;
+        rounds.blur();
+        void act({ action: "backprop", key: recommendation.key, additionalBudget: rounds.valueAsNumber })
+          .finally(() => { submit.disabled = Boolean(state?.busy); });
+      };
+      card.append(form);
+    }
+  }
+}
+
+function toggleHistory(lane, open) {
+  if (open) expandedHistory.add(lane);
+  else expandedHistory.delete(lane);
+  render();
+  requestAnimationFrame(() => {
+    const row = [...rows.children].find(item => item.dataset.round === lane);
+    if (!row) return;
+    locate(row);
+    const control = open ? roundFrames.get(lane)?.title : row.querySelector(".round-summary");
+    control?.focus({ preventScroll: true });
+  });
+}
+
+function syncRoundFrames(rounds) {
+  for (const [lane, frame] of roundFrames) {
+    if (rounds.has(lane)) continue;
+    frame.box.remove();
+    roundFrames.delete(lane);
+  }
+  for (const [lane, { number, members }] of rounds) {
+    let frame = roundFrames.get(lane);
+    if (!frame) {
+      const box = node("div", "round-frame");
+      box.dataset.roundFrame = lane;
+      const title = button("", () => toggleHistory(lane, false), "round-frame-title");
+      title.setAttribute("aria-expanded", "true");
+      box.append(title);
+      $("round-frames").append(box);
+      frame = { box, title };
+      roundFrames.set(lane, frame);
+    }
+    frame.members = members;
+    const label = `第 ${number} 轮`;
+    if (frame.title.textContent !== label) {
+      frame.title.textContent = label;
+      frame.title.setAttribute("aria-label", `收起${label}`);
+    }
+  }
+}
+
+function measureRoundFrames(origin) {
+  for (const frame of roundFrames.values()) {
+    const bounds = frame.members.map(row => row.getBoundingClientRect());
+    const left = (Math.min(...bounds.map(box => box.left)) - origin.left) / view.scale - 14;
+    const top = (Math.min(...bounds.map(box => box.top)) - origin.top) / view.scale - 32;
+    const width = (Math.max(...bounds.map(box => box.right)) - origin.left) / view.scale + 14 - left;
+    const height = (Math.max(...bounds.map(box => box.bottom)) - origin.top) / view.scale + 14 - top;
+    frame.bounds = { left, top, width, height, titleWidth: frame.title.offsetWidth, titleHeight: frame.title.offsetHeight };
+    Object.assign(frame.box.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
+  }
+  positionRoundTitles();
+}
+
+function positionRoundTitles() {
+  const labelScale = Math.max(1, .82 / view.scale);
+  for (const frame of roundFrames.values()) {
+    if (!frame.bounds) continue;
+    const { left, top, width, height, titleWidth, titleHeight } = frame.bounds;
+    const x = Math.max(8, Math.min(width - titleWidth * labelScale - 8, (14 - view.x) / view.scale - left));
+    const halfLabel = titleHeight * labelScale / 2;
+    const y = Math.max(-halfLabel, Math.min(height - halfLabel * 2 - 4, (44 - view.y) / view.scale - top));
+    frame.title.style.translate = `${x}px ${y}px`;
+    frame.title.style.scale = labelScale;
+  }
+}
+
+function roundSummary(lane, number, { description, image, outcome }) {
+  const group = node("section", "row");
+  const title = `第 ${number} 轮`;
+  const card = button("", () => toggleHistory(lane, true), "node round-summary");
+  card.setAttribute("aria-label", `展开${title}`);
+  card.setAttribute("aria-expanded", "false");
+  const head = node("div", "round-summary-head");
+  const text = node("div");
+  text.append(node("strong", "", title));
+  if (description) text.append(node("span", "", description));
+  head.append(image ? media({ url: image }, "") : icon("model", "stamp"), text);
+  const cue = node("span", "round-summary-cue", "展开流程");
+  cue.setAttribute("aria-hidden", "true");
+  card.append(head, cue);
+  if (outcome) card.append(node("span", "round-outcome", outcome === "reverted" ? "已撤回" : "已恢复修正前版本"));
+  group.append(ports(card));
+  return group;
+}
+
 function render() {
   const layout = [];
+  const rounds = new Map();
   const progress = workflowActivity();
   const announcement = state ? `${stages[state.phase] ?? "工作流"} · ${progress.text}` : "";
   const live = $("workflow-status");
   if (live.textContent !== announcement) live.textContent = announcement;
-  if (assets.length) layout.push(syncRow("assets", { assets, locked: Boolean(state) }, assetRow));
+  let column = 2;
+  function place(element, x, y, lane) {
+    element.style.gridColumn = x;
+    element.style.gridRow = y;
+    element.dataset.lane = lane;
+    layout.push(element);
+  }
+  if (assets.length) place(syncRow("assets", { assets, locked: Boolean(state) }, assetRow), column++, 1, "main");
   if (state) {
-    const { phase, status, connected, busy, error, activity, text, permissions, stageBudgets } = state;
-    const active = state.stages[phase];
-    const budgetsOpen = rows.querySelector(".agent-budgets")?.open;
-    const agent = syncRow("agent", { phase, status, connected, busy, error, activity, text, permissions, active, stageBudgets, progress }, agentRow);
-    if (budgetsOpen && agent.querySelector(".agent-budgets")) agent.querySelector(".agent-budgets").open = true;
-    layout.push(agent);
-    for (const stage of Object.values(state.stages)) {
-      const composition = state.stages.composition;
-      const preview = stage.phase === "geometry" && (stage.glb ? stage :
-        (state.phase !== "geometry" && composition?.glb && composition.iteration >= stage.iteration &&
-          composition.revisionId === stage.revisionId ? composition : undefined));
-      const active = state.phase === stage.phase;
-      const activity = active ? progress : undefined;
-      layout.push(syncRow(stage.phase, { stage, previewUrl: preview?.glb, activity, busy: active && state.busy,
-        exportMessage: active && exportMessage, exporting: active && exporting(stage) },
-        () => stage.phase === "geometry" ? geometryRow(stage, preview, activity) : stageRow(stage, activity)));
-      if (stage.attachments?.length) layout.push(syncRow(`${stage.phase}-assets`, stage.attachments, () => {
-        const group = node("section", "row group");
-        const cards = node("div", "cards");
-        for (const asset of stage.attachments) cards.append(tile({ name: asset.label, subtitle: "阶段预览", kind: "photo", url: asset.url, sample: asset.sample }));
-        group.append(cards);
-        return group;
-      }));
+    const { phase, status, connected, busy, error, activity, text, permissions, stageBudgets, branches = [] } = state;
+    const active = selectedStage();
+    const agent = syncRow("agent", { phase, status, connected, busy, error, activity, text, permissions, active, stageBudgets, progress,
+      understanding: state.understanding, geometry: state.stages.geometry?.objects }, agentRow);
+    place(agent, column++, 1, "main");
+    const main = { ...state.stages };
+    for (const target of [...branches.map(branch => branch.targetPhase), active?.recommendation?.targetPhase]) {
+      if (target && target !== "planning_patch") main[target] ??= { phase: target };
+    }
+    const mainStages = Object.keys(stages).flatMap(key => main[key] ? [main[key]] : []);
+    const feedbackSources = new Map();
+    const summaries = new Map();
+    let pending;
+    function visibleStage(lane, phase) {
+      const row = summaries.get(lane) ?? savedRows.get(rowKey(lane, phase))?.element;
+      return layout.includes(row) ? row : undefined;
+    }
+    function branchAnchor(branch) {
+      const prior = previousStage(branch.id, branch.targetPhase);
+      return visibleStage(prior?.lane ?? branch.sourceBranchId ?? "main", branch.targetPhase) ??
+        visibleStage("main", branch.targetPhase) ?? agent;
+    }
+    function connectBranch(element, anchor, source) {
+      if (!anchor) return;
+      element.dataset.fork = anchor.dataset.row;
+      if (source) element.dataset.feedback = source.dataset.row;
+      else delete element.dataset.feedback;
+    }
+    function placeLane(items, lane, x, y, branch, anchor) {
+      if (!items.length) return;
+      const source = branch && (feedbackSources.get(branch.id) ?? visibleStage(branch.sourceBranchId ?? "main", branch.sourcePhase));
+      const historical = lane !== activeLane();
+      if (historical && !expandedHistory.has(lane)) {
+        const next = branches.findLast(item => (item.sourceBranchId ?? "main") === lane);
+        const last = next ? items.find(stage => stage.phase === next.sourcePhase) : items.at(-1);
+        const phase = next?.sourcePhase ?? last?.phase;
+        const iteration = next?.sourceIteration ?? last?.iteration;
+        const details = {
+          description: [stages[phase], iteration === undefined ? undefined : `第 ${iteration} 版`].filter(Boolean).join(" · "),
+          image: (last?.iteration === iteration ? last?.render : undefined) ?? next?.evidence?.comparison?.views?.reference,
+          outcome: branch?.outcome,
+        };
+        const summary = syncRow(rowKey(lane, "round-history"), { y, details }, () => roundSummary(lane, y, details));
+        summaries.set(lane, summary);
+        summary.dataset.round = lane;
+        connectBranch(summary, anchor, source);
+        place(summary, x, y, lane);
+        return;
+      }
+      const first = layout.length;
+      const composition = items.find(stage => stage.phase === "composition");
+      for (const [index, stage] of items.entries()) {
+        const key = rowKey(lane, stage.phase);
+        const current = key === activeRowKey();
+        const badge = current ? progress : undefined;
+        const preview = stage.phase === "geometry" && geometryPreview(stage, composition, current);
+        const original = stage.phase === "geometry" && previousStage(lane, stage.phase);
+        const entry = index === 0 && branch;
+        let description;
+        if (entry) {
+          const from = entry.sourceIteration === undefined ? stages[entry.sourcePhase] : `${stages[entry.sourcePhase]}第 ${entry.sourceIteration} 版`;
+          description = [`第 ${y - 1} 次${entry.sourcePhase === entry.targetPhase ? "修订" : "回溯"}`, `反馈来自${from}`];
+          if (entry.reason) description.push(entry.reason);
+          if (entry.outcome) description.push(entry.outcome === "regressed" ? "差异扩大，已恢复修订前版本" : "规划补丁已撤回");
+        }
+        const open = () => openWorkflowDetails({ lane, phase: stage.phase, description, key }, true);
+        const element = syncRow(key, { stage, previewUrl: preview?.glb, original, badge, busy: current && busy, connected,
+          exportMessage: current && exportMessage, exporting: current && exporting(stage), description }, previous =>
+          stage.phase === "geometry" ? geometryRow(stage, preview, badge, open, previous, original, key) : stageRow(stage, badge, open, key));
+        if (entry) connectBranch(element, anchor, source);
+        if (historical && index === 0) element.dataset.round = lane;
+        else delete element.dataset.round;
+        place(element, x++, y, lane);
+        if (stage.attachments?.length) place(syncRow(`${key}-assets`, stage.attachments, () => {
+          const group = node("section", "row group");
+          const cards = node("div", "cards");
+          for (const [index, asset] of stage.attachments.entries()) cards.append(tile({
+            name: asset.label, subtitle: "阶段预览", kind: "photo", url: asset.url, sample: asset.sample, key: `${key}:attachment:${index}`,
+          }));
+          group.append(cards);
+          return group;
+        }), x++, y, lane);
+        const history = branches.filter(item => (item.sourceBranchId ?? "main") === lane && item.sourcePhase === stage.phase &&
+          item.sourcePhase !== item.targetPhase);
+        function placeComparison(suffix, revision) {
+          const comparisonKey = `${key}-comparison${suffix}`;
+          const heatmap = syncRow(comparisonKey, { comparison: stage.comparison,
+            recommendation: stage.recommendation, revisionId: revision?.id, evidence: revision?.evidence }, () =>
+            heatmapRow(stage, () => openWorkflowDetails({ lane, phase: stage.phase, comparison: true,
+              evidenceId: revision?.id, key: comparisonKey }, true), revision, comparisonKey));
+          delete heatmap.dataset.feedbackTarget;
+          if (revision) {
+            heatmap.dataset.evidenceId = revision.id;
+            feedbackSources.set(revision.id, heatmap);
+          }
+          else if (current && stage.recommendation) pending = heatmap;
+          place(heatmap, x++, y, lane);
+        }
+        const liveComparison = current && stage.recommendation;
+        const version = stage.comparison?.iteration ?? stage.recommendation?.reviewedIteration ?? stage.iteration;
+        const primary = !liveComparison && history.find(item => item.sourceIteration === version);
+        if (stage.comparison || stage.recommendation || primary) placeComparison("", primary || undefined);
+        for (const revision of history) if (revision !== primary) placeComparison(`-${revision.id}`, revision);
+      }
+      if (historical) rounds.set(lane, { number: y, members: layout.slice(first) });
+    }
+    placeLane(mainStages, "main", column, 1);
+    branches.forEach((branch, index) => {
+      const anchor = branchAnchor(branch);
+      placeLane(Object.values(branch.stages), branch.id, Number(anchor.style.gridColumnStart), index + 2, branch, anchor);
+    });
+    if (pending) {
+      const lane = state.branchId ?? "main";
+      const target = active.recommendation.targetPhase;
+      const prior = previousStage(lane, target);
+      const node = visibleStage(lane, target) ?? visibleStage(prior?.lane ?? "main", target);
+      pending.dataset.feedbackTarget = (node ?? agent).dataset.row;
     }
   }
   for (const [index, element] of layout.entries()) {
@@ -752,12 +1716,14 @@ function render() {
   $("file-count").textContent = assets.length ? `${assets.length}/4` : "";
   $("demo").hidden = Boolean(state);
   $("new").hidden = !state;
-  $("new").disabled = Boolean(state && !example && (state.busy || exporting(state.stages[state.phase])));
+  $("new").disabled = Boolean(state && !example && (state.busy || exporting(selectedStage())));
   $("follow").hidden = !state;
   $("project-name").textContent = example ? "高山木屋" : state ? state.prompt.trim().split("\n")[0] : "未命名场景";
   const connection = $("connection");
   connection.className = `connection${example ? " demo" : state?.status === "running" || state?.status === "idle" ? " live" : ""}`;
   connection.lastChild.textContent = example ? "示例模式" : connection.classList.contains("live") ? "Agent 已连接" : "本地工作区";
+  syncCardDetails();
+  syncRoundFrames(rounds);
   requestAnimationFrame(wire);
 }
 
@@ -809,15 +1775,55 @@ async function api(path, request) {
 function post(body) {
   return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
+function restoreLiveEvidence(snapshot) {
+  // The original Agent server remains open while it is running. Its snapshots may predate archive indexing.
+  if (location.port !== "4370" || !snapshot.connected) return;
+  for (const branch of snapshot.branches ?? []) {
+    if (branch.evidence || branch.sourcePhase === branch.targetPhase) continue;
+    const key = `${snapshot.id}/${branch.id}`;
+    const cached = liveEvidence.get(key);
+    if (cached?.evidence) {
+      branch.evidence = cached.evidence;
+      continue;
+    }
+    if (cached?.retryAfter > Date.now()) continue;
+    const lookup = { retryAfter: Date.now() + 10_000 };
+    liveEvidence.set(key, lookup);
+    const url = new URL(`/api/runs/${snapshot.id}/evidence/${branch.id}`, location.origin);
+    url.port = "4371";
+    void api(url, { signal: AbortSignal.timeout(5000) }).then(evidence => {
+      if (evidence.comparison?.iteration !== branch.sourceIteration) return;
+      lookup.evidence = evidence;
+      const visible = state?.id === snapshot.id && state.branches?.find(item => item.id === branch.id);
+      if (visible && !visible.evidence) {
+        visible.evidence = evidence;
+        render();
+      }
+    }).catch(() => {});
+  }
+}
 function accept(snapshot) {
+  const newBranch = state?.id === snapshot.id && snapshot.branchId && snapshot.branchId !== state.branchId &&
+    !state.branches?.some(branch => branch.id === snapshot.branchId);
+  const branch = newBranch && snapshot.branches?.find(item => item.id === snapshot.branchId);
+  if (state?.id !== snapshot.id) expandedHistory.clear();
+  if (branch) {
+    expandedHistory.delete(activeLane());
+    expandedHistory.delete(branch.sourceBranchId ?? "main");
+  }
+  if (branch && expandedCard?.phase === branch.sourcePhase && expandedCard.lane === (branch.sourceBranchId ?? "main")) {
+    expandedCard = undefined;
+  }
   if (snapshot.sceneId && (state?.id !== snapshot.id || !state?.sceneId)) localStorage.setItem(runKey, snapshot.id);
   state = snapshot;
+  restoreLiveEvidence(snapshot);
   if (snapshot.assets.every(asset => asset.uploaded)) {
     for (const asset of assets) if (asset.url?.startsWith("blob:")) URL.revokeObjectURL(asset.url);
     assets = snapshot.assets;
   }
   prompt.value = snapshot.prompt;
   render();
+  if (branch) requestAnimationFrame(() => locate(savedRows.get(rowKey(branch.id, branch.targetPhase))?.element ?? savedRows.get(activeRowKey())?.element));
 }
 async function poll(id) {
   try {
@@ -905,9 +1911,9 @@ function demoAdvance(phase) {
     allowance: planned.allowance };
   planned.allowance.spent = phase === "geometry" ? 2 : 1;
   if (phase === "geometry") stage.objects = [
-    { id: "terrain", label: "山地地形", status: "built", sample: "terrain" },
-    { id: "cabin", label: "木屋主体", status: "built", sample: "cabin" },
-    { id: "trees", label: "针叶林", status: "built", sample: "trees" },
+    { id: "terrain", label: "山地地形", status: "planned" },
+    { id: "cabin", label: "木屋主体", status: "planned" },
+    { id: "trees", label: "针叶林", status: "planned" },
   ];
   if (phase === "materials_base") stage.attachments = [
     { label: "木材与岩石", sample: "material" }, { label: "中性光材质检查", sample: "clay" },
@@ -917,19 +1923,36 @@ function demoAdvance(phase) {
   Object.assign(state, { phase, busy: !["composition", "final"].includes(phase), text: "" });
   state.stages[phase] = stage;
   render();
+  if (phase === "geometry") {
+    let index = 0;
+    const advance = () => {
+      const previous = stage.objects[index - 1];
+      if (previous) Object.assign(previous, { status: "built", progress: undefined, sample: previous.id });
+      const current = stage.objects[index++];
+      if (current) current.progress = "building";
+      render();
+      demoTimer = setTimeout(current ? advance : () => demoAdvance("composition"), 620);
+    };
+    demoTimer = setTimeout(advance, 280);
+    return;
+  }
   if (phase === "composition") requestAnimationFrame(() => frame());
-  const next = { geometry: "composition", materials_base: "lighting_base", lighting_base: "appearance", appearance: "final" }[phase];
+  const next = { materials_base: "lighting_base", lighting_base: "appearance", appearance: "final" }[phase];
   if (next) demoTimer = setTimeout(() => demoAdvance(next), 1600);
 }
 function reset(forget = true) {
   clearTimeout(pollTimer);
   clearTimeout(demoTimer);
+  expandedCard = undefined;
+  expandedHistory.clear();
+  if ($("inspector").open) $("inspector").close();
   if (forget) {
     if (localStorage.getItem(runKey) === state?.id) localStorage.removeItem(runKey);
     sessionStorage.removeItem(runKey);
   }
   startingExport = false;
   exportMessage = "";
+  selectedSceneRegion = undefined;
   for (const asset of assets) if (asset.url?.startsWith("blob:")) URL.revokeObjectURL(asset.url);
   example = false;
   assets = [];
