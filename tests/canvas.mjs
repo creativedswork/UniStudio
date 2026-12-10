@@ -419,6 +419,17 @@ try {
   await progress.locator("#detail-body img").waitFor();
   await progress.getByRole("button", { name: "关闭预览" }).click();
 
+  const finalViewer = "/api/runs/workflow-test/viewer/main/final/6";
+  await progress.route(`**${finalViewer}/state`, route => route.fulfill({ json: { iteration: 6 } }));
+  await progress.route(`**${finalViewer}`, route => route.fulfill({ contentType: "text/html", body: "<canvas id='plugin-render'></canvas>" }));
+  await delivery.getByRole("button", { name: "打开 3D 预览 · 最终交付", exact: true }).click();
+  const pluginFrame = progress.locator("iframe.plugin-preview");
+  await progress.frameLocator("iframe.plugin-preview").locator("#plugin-render").waitFor();
+  assert.ok((await pluginFrame.getAttribute("src")).endsWith(finalViewer));
+  assert.equal(await progress.locator("#detail-actions").isVisible(), false);
+  await progress.getByRole("button", { name: "关闭预览" }).click();
+  await pluginFrame.waitFor({ state: "detached" });
+
   const heatmapStage = { phase: "final", iteration: 6, render: "/heatmap-fixture.png", comparison: {
     iteration: 6, views: { reference: "/heatmap-fixture.png" },
   }, recommendation: { key: "geometry-review", targetPhase: "geometry", reason: "木屋轮廓偏离参考图", scope: ["木屋主体"], remainingHops: 2, actionable: true } };

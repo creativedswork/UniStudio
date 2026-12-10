@@ -372,10 +372,10 @@ function detailsTrigger(control) {
   return control;
 }
 
-function tile({ name, subtitle, url, model, sample, kind = "model", empty, detail, onClick, nodeId, unavailable, baseline, wired = true, key }) {
+function tile({ name, subtitle, url, model, sample, kind = "model", empty, detail, onClick, nodeId, unavailable, baseline, wired = true, key, viewer }) {
   const card = node("article", `node tile${empty ? " empty" : ""}`);
   const imageOnly = kind === "photo" && !model && !baseline && !unavailable && Boolean(url || sample);
-  const evidence = { title: name, note: detail || subtitle, image: kind === "photo" ? url : undefined, model, sample, nodeId, unavailable, baseline };
+  const evidence = { title: name, note: detail || subtitle, image: kind === "photo" ? url : undefined, model, sample, nodeId, unavailable, baseline, viewer };
   const activate = imageOnly ? () => inspect({ title: name, note: subtitle, image: url, imageSample: sample }) :
     () => openCardDetails({ key }, true);
   const face = button("", onClick ?? activate, "tile-trigger");
@@ -403,13 +403,27 @@ function resetInspectionView() {
   closePreview = undefined;
   return ++inspectionVersion;
 }
-function inspect({ title, note, image, imageSample, model, sample, views = [], nodeId, baseline, delivery }) {
+async function pluginViewerUrl(path) {
+  const url = new URL(path, location.href);
+  const ports = location.port === "4370" ? ["4370", "4371"] : [location.port];
+  for (const port of ports) {
+    url.port = port;
+    try {
+      const response = await fetch(`${url.href}/state`, { signal: AbortSignal.timeout(3500) });
+      if (response.ok && response.headers.get("Content-Type")?.includes("application/json")) return url.href;
+    } catch { /* A running workspace can use the newer local Studio viewer service. */ }
+  }
+}
+
+function inspect({ title, note, image, imageSample, model, sample, views = [], nodeId, baseline, delivery, viewer }) {
   const dialog = $("inspector");
   const target = $("detail-body");
   const help = $("preview-help");
+  help.textContent = "拖动旋转 · 滚轮或双指缩放 · WASD 移动";
   $("detail-title").textContent = title;
   $("detail-note").textContent = note || "";
   const actions = $("detail-actions");
+  actions.hidden = false;
   actions.replaceChildren();
   let modelPreview;
   const fit = button("适应模型", () => modelPreview?.fit());
@@ -432,7 +446,7 @@ function inspect({ title, note, image, imageSample, model, sample, views = [], n
     img.alt = label;
     target.replaceChildren(img);
   }
-  async function showModel(source = { model, sample, nodeId, delivery }) {
+  async function showModel(source = { model, sample, nodeId, delivery, viewer }) {
     const version = resetInspectionView();
     fit.hidden = true;
     renderCamera.hidden = true;
@@ -443,6 +457,28 @@ function inspect({ title, note, image, imageSample, model, sample, views = [], n
     viewport.append(node("p", "", "正在加载 3D 预览"));
     target.replaceChildren(viewport);
     try {
+      if (source.viewer) {
+        const url = await pluginViewerUrl(source.viewer);
+        if (version !== inspectionVersion) return;
+        if (url) {
+          const frame = node("iframe", "plugin-preview");
+          frame.title = `${title} · UniBlenderScene 3D 预览`;
+          frame.src = url;
+          target.replaceChildren(frame);
+          const origin = new URL(url).origin;
+          const close = event => {
+            if (event.origin === origin && event.source === frame.contentWindow && event.data === "unistudio:close-preview") dialog.close();
+          };
+          window.addEventListener("message", close);
+          closePreview = () => {
+            window.removeEventListener("message", close);
+            frame.remove();
+          };
+          actions.hidden = true;
+          return;
+        }
+        help.textContent = "快速预览 · 拖动旋转 · 滚轮或双指缩放 · WASD 移动";
+      }
       const module = await previewModule();
       if (version !== inspectionVersion) return;
       const preview = await module.openPreview(viewport, source);
@@ -818,7 +854,7 @@ function stageHeading(card, glyph, name, subtitle, activity, open, key) {
   });
 }
 
-function geometryRow(stage, structuralPreview, activity, open, previous, original, key) {
+function geometryRow(stage, structuralPreview, activity, open, previous, original, key, lane) {
   const group = node("section", "row");
   const models = stage.objects ?? [];
   const visible = models.filter(model => model.progress || model.status !== "planned");
@@ -835,7 +871,7 @@ function geometryRow(stage, structuralPreview, activity, open, previous, origina
   const cards = node("div", "geometry-cards");
   const oldCards = new Map([...previous?.querySelectorAll("[data-geometry-id]") ?? []].map(card => [card.dataset.geometryId, card.dataset.lifecycle]));
   if (scenePreview) cards.append(tile({ name: "结构预览", subtitle: `第 ${structuralPreview?.iteration ?? stage.iteration} 版`,
-    url: stage.render, model: sceneModel, kind: "photo", key: `${key}:structure`, wired: false }));
+    url: stage.render, model: sceneModel, viewer: stageViewer(structuralPreview, lane), kind: "photo", key: `${key}:structure`, wired: false }));
   const targets = new Map();
   const originalPreview = original && geometryPreview(original.stage, laneStages(original.lane)?.composition, false);
   const originalIds = new Set((original?.stage.objects ?? []).filter(item => item.status === "built").map(item => item.id));
@@ -919,7 +955,13 @@ function stageEvidence(stage, structure) {
       { iteration: stage.iteration, assets: stage.previewAssets } : undefined };
 }
 
-function stageRow(stage, activity, open, key) {
+function stageViewer(stage, lane) {
+  if (!state?.sceneId || !stage?.glb || !["geometry", "composition", "final"].includes(stage.phase) ||
+      !Number.isSafeInteger(stage.iteration)) return;
+  return `/api/runs/${state.id}/viewer/${lane}/${stage.phase}/${stage.iteration}`;
+}
+
+function stageRow(stage, activity, open, key, lane) {
   const { phase } = stage;
   const group = node("section", "row");
   const card = node("article", `node phase${activity ? " current" : ""}`);
@@ -939,7 +981,7 @@ function stageRow(stage, activity, open, key) {
     preview.setAttribute("aria-label", `查看${sampleLabel[phase]}`);
     preview.append(media({ url: stage.render, sample: stage.sample, kind: "photo" }, sampleLabel[phase]));
     mediaFrame.append(preview);
-    if (stage.glb || stage.sample) mediaFrame.append(previewBadge(stageEvidence(stage)));
+    if (stage.glb || stage.sample) mediaFrame.append(previewBadge({ ...stageEvidence(stage), viewer: stageViewer(stage, lane) }));
     card.append(mediaFrame);
   }
   group.append(ports(card));
@@ -1656,7 +1698,7 @@ function render() {
         const open = () => openWorkflowDetails({ lane, phase: stage.phase, description, key }, true);
         const element = syncRow(key, { stage, previewUrl: preview?.glb, original, badge, busy: current && busy, connected,
           exportMessage: current && exportMessage, exporting: current && exporting(stage), description }, previous =>
-          stage.phase === "geometry" ? geometryRow(stage, preview, badge, open, previous, original, key) : stageRow(stage, badge, open, key));
+          stage.phase === "geometry" ? geometryRow(stage, preview, badge, open, previous, original, key, lane) : stageRow(stage, badge, open, key, lane));
         if (entry) connectBranch(element, anchor, source);
         if (historical && index === 0) element.dataset.round = lane;
         else delete element.dataset.round;

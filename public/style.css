@@ -329,6 +329,7 @@ dialog::backdrop { background: #25194478; backdrop-filter: blur(3px); }
 #detail-body { background: #f1eef7; min-height: 110px; border-radius: 10px; overflow: hidden; color: var(--muted); }
 #detail-body img { width: 100%; display: block; max-height: 64dvh; object-fit: contain; }
 #detail-body > .media { height: auto; min-height: 110px; }
+.plugin-preview { display: block; width: 100%; height: min(680px, 73dvh); border: 0; }
 .preview-viewport { width: 100%; aspect-ratio: 50 / 31; max-height: min(420px, 64dvh); overflow: hidden; display: grid; place-items: center; }
 .preview-viewport canvas { width: 100%; height: 100%; display: block; }
 .preview-viewport canvas:focus-visible { outline-offset: -2px; }

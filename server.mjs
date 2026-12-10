@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, createReadStream } from "node:fs";
 import { createServer } from "node:http";
-import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { join, extname, resolve, sep } from "node:path";
@@ -12,6 +12,7 @@ import { z } from "zod";
 
 const root = fileURLToPath(new URL("./", import.meta.url));
 const pluginRoot = resolve(root, process.env.UNIBLENDER_ROOT || "../CodexBlenderPlugin");
+const pluginViewerFile = join(pluginRoot, "dist", "widget.html");
 const runsRoot = join(root, ".canova/runs/studio");
 const port = Number(process.env.STUDIO_PORT || 4370);
 const mcpPort = Number(process.env.STUDIO_MCP_PORT || 4412);
@@ -20,7 +21,7 @@ const origin = `http://127.0.0.1:${port}`;
 const hostnames = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
 const stages = new Set(["geometry", "composition", "materials", "lighting", "materials_base", "lighting_base", "appearance", "final"]);
 const formats = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".glb": "model/gltf-binary" };
-const previewResources = new Set(["render-profile.json", "environment.exr"]);
+const previewResources = /^(?:render-profile[.]json|scene-graph[.]json|environment[.]exr|background[.]exr|lightmap-\d+[.]png)$/;
 const runs = new Map();
 const runIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const referencePattern = /^reference(?:-[2-6])?$/;
@@ -405,6 +406,68 @@ function archivedPreview(run, relativePath) {
   return savePreview(run, key, file => copyFile(join(runsRoot, run.sceneId, relativePath), file));
 }
 
+async function scenePreview(run, lane, phase, iteration) {
+  const stage = (lane === "main" ? run.stages : run.branches?.find(item => item.id === lane)?.stages)?.[phase];
+  if (stage?.iteration !== iteration || !stage.glb) return;
+  const delivery = phase === "final" && stage.purpose === "delivery";
+  if (!delivery && !["geometry", "composition"].includes(phase)) return;
+  const revision = stage.revisionId;
+  if (revision && !runIdPattern.test(revision)) return;
+  const relative = delivery ? `artifacts/${iteration}` :
+    revision ? `revisions/${revision}/previews/${phase}/${iteration}` : `previews/${iteration}`;
+  const directory = join(runsRoot, run.sceneId, relative);
+  const archived = new Map((stage.previewAssets ?? []).filter(({ url }) => url.startsWith("/api/")).map(({ name, url }) => [name, url]));
+  if (stage.glb.startsWith("/api/")) archived.set("final.glb", stage.glb);
+  const archiveFiles = await readdir(directory).catch(() => []);
+  const nativeFiles = new Set(archiveFiles.filter(name => name === "final.glb" || previewResources.test(name)));
+  const profileUrl = archived.get("render-profile.json");
+  const profilePath = profileUrl ? join(run.directory, profileUrl.split("/").at(-1)) : join(directory, "render-profile.json");
+  const profile = await readFile(profilePath, "utf8").then(JSON.parse).catch(() => undefined);
+  if (profile?.iteration !== iteration || profile.source?.phase !== phase ||
+      profile.previewMode !== (delivery ? "final" : "structural") ||
+      (!delivery && (profile.source.revisionId ?? null) !== (revision ?? null))) return;
+  const required = ["final.glb", "render-profile.json", "scene-graph.json"];
+  if (!required.every(name => archived.has(name) || nativeFiles.has(name))) return;
+  return { stage, delivery, profile, archived, directory, nativeFiles };
+}
+
+async function readyLivePreview(run, lane, iteration) {
+  if (lane !== (run.branchId ?? "main")) return;
+  const result = await mcpCall("scene_get", { sceneId: run.sceneId, images: "none", viewerState: true }).catch(() => undefined);
+  if (result?.id !== run.sceneId || result.exportedIteration !== iteration || result.workflowState?.presentation.iteration !== iteration ||
+      !result.threeRT?.liveAvailable || !result.realtimeUrl || result.threeRTRender?.status !== "done" ||
+      result.threeRTRender.iteration !== iteration || result.threeRTRender.exportVersion !== result.exportVersion) return;
+  const liveUrl = new URL(result.realtimeUrl);
+  if (liveUrl.origin !== mcpOrigin || liveUrl.pathname !== `/realtime/${run.sceneId}`) return;
+  const { exportVersion, threeRT, realtimeUrl, threeRTRender } = result;
+  const images = (result.artifacts ?? []).filter(asset => asset.name === "threert.png");
+  return { exportVersion, threeRT, realtimeUrl, threeRTRender, images };
+}
+
+async function sceneViewerState(run, viewer, lane, pathname) {
+  const { stage, delivery, profile, archived, nativeFiles } = viewer;
+  const names = new Set([...archived.keys(), ...nativeFiles]);
+  const artifacts = [...names].map(name => ({ name, url: archived.get(name) ?? `${pathname}/asset/${name}` }));
+  artifacts.push(...(stage.views ?? []));
+  const references = run.assets.map((asset, index) => ({ asset, index })).filter(({ asset }) => asset.extension !== ".glb")
+    .map(({ asset, index }, position) => ({ name: asset.name, assetName: position ? `reference-${position + 1}` : "reference",
+      url: `/api/runs/${run.id}/files/${index}` }));
+  const iteration = stage.iteration;
+  const live = delivery ? await readyLivePreview(run, lane, iteration) : undefined;
+  if (live) artifacts.push(...live.images);
+  return {
+    id: run.sceneId, stage: delivery ? (stage.status === "best_effort" ? "best_effort" : "completed") : "awaiting_review", iteration,
+    renderUrl: stage.render, bestRenderUrl: stage.render,
+    exportedIteration: delivery ? iteration : undefined, previewedIteration: delivery ? undefined : iteration,
+    artifacts, reference: references[0] ?? null, references,
+    exportVersion: live?.exportVersion, threeRT: live?.threeRT, realtimeUrl: live?.realtimeUrl, threeRTRender: live?.threeRTRender,
+    reviewViews: stage.views?.map(view => view.name),
+    workflowState: { phase: stage.phase, status: stage.status, presentation: {
+      mode: delivery ? "appearance" : "structural", iteration, purpose: profile.source.purpose, source: profile.source.kind,
+    } },
+  };
+}
+
 function branchEvidencePath(run, branch) {
   return join(run.directory, `evidence-${branch.id}.json`);
 }
@@ -586,8 +649,8 @@ async function projectScene(run, snapshot) {
       return [{ ...artifact, label: candidate?.label || "外观候选" }];
     }),
     glb: artifacts.find(artifact => artifact.name === "final.glb")?.url,
-    previewAssets: state.presentation.purpose === "delivery" ?
-      artifacts.filter(artifact => previewResources.has(artifact.name)) : undefined,
+    previewAssets: hasDeliveryGlb(artifacts) ?
+      artifacts.filter(artifact => previewResources.test(artifact.name)) : undefined,
     files: state.presentation.purpose === "delivery" ? artifacts.filter(artifact => /[.](glb|blend)$/.test(artifact.name)) : [],
     exportIssue: state.presentation.purpose === "delivery" ? run.exportIssue : undefined,
     decision: state.pendingDecision,
@@ -849,16 +912,62 @@ const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, origin).pathname;
     const pageOrigin = request.headers.origin;
     const evidenceRoute = request.method === "GET" && /^\/api\/runs\/([a-f0-9-]+)\/evidence\/([a-f0-9-]+)$/.exec(pathname);
-    const liveOrigin = port === 4371 && evidenceRoute && pageOrigin === `http://${request.headers.host.split(":")[0]}:4370`;
+    const viewerRoute = request.method === "GET" &&
+      /^\/api\/runs\/([a-f0-9-]+)\/viewer\/(main|[a-f0-9-]+)\/(geometry|composition|final)\/(\d+)(?:\/(state|asset\/([a-z0-9.-]+)))?$/.exec(pathname);
+    const liveOrigin = port === 4371 && (evidenceRoute || viewerRoute?.[5] === "state") &&
+      pageOrigin === `http://${request.headers.host.split(":")[0]}:4370`;
     if (pageOrigin && !(liveOrigin || pageOrigin === origin || pageOrigin === `http://localhost:${port}`)) throw error("请求来源无效", 403);
     if (request.headers["sec-fetch-site"] === "cross-site") throw error("请求来源无效", 403);
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
-    if (evidenceRoute) {
-      if (liveOrigin) {
-        response.setHeader("Access-Control-Allow-Origin", pageOrigin);
-        response.setHeader("Vary", "Origin");
+    if (liveOrigin) {
+      response.setHeader("Access-Control-Allow-Origin", pageOrigin);
+      response.setHeader("Vary", "Origin");
+    }
+    if (viewerRoute) {
+      const [, id, lane, phase, version, action, name] = viewerRoute;
+      const run = await loadRun(id);
+      let viewer = run && await scenePreview(run, lane, phase, Number(version));
+      if (!viewer && run && run.branchId === (lane === "main" ? undefined : lane)) {
+        await refreshScene(run);
+        viewer = await scenePreview(run, lane, phase, Number(version));
       }
+      if (!viewer) throw error("此版本没有插件预览", 404);
+      if (action === "state") {
+        if (!(await stat(pluginViewerFile).catch(() => undefined))?.isFile()) throw error("插件预览器尚未构建", 404);
+        return json(response, await sceneViewerState(run, viewer, lane, pathname.slice(0, -"/state".length)));
+      }
+      if (name) {
+        if (!viewer.nativeFiles.has(name)) throw error("预览文件不存在", 404);
+        const contentType = name.endsWith(".json") ? "application/json" : formats[extname(name)] ?? "application/octet-stream";
+        response.writeHead(200, { "Content-Type": contentType });
+        return createReadStream(join(viewer.directory, name)).on("error", () => response.destroy()).pipe(response);
+      }
+      const widget = await readFile(pluginViewerFile, "utf8").catch(() => undefined);
+      if (!widget) throw error("插件预览器尚未构建", 404);
+      const legacyHost = port === 4371 ? ` http://${request.headers.host.split(":")[0]}:4370` : "";
+      response.writeHead(200, { "Content-Type": mime[".html"], "Cache-Control": "no-store",
+        "Content-Security-Policy": `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob: ${mcpOrigin}; connect-src 'self' blob: ${mcpOrigin}; frame-ancestors 'self'${legacyHost}; base-uri 'none'`,
+      });
+      const embedded = widget.replace("<body>", "<body data-browser-preview data-studio-preview>")
+        .replace("</head>", '<style>[data-studio-preview] #render-backend:has(option[value="threert"]:enabled){display:inline-block}</style></head>')
+        .replace("</body>", `<script>
+        const backend = document.getElementById("render-backend");
+        const option = backend.querySelector('option[value="threert"]');
+        const ready = new MutationObserver(() => {
+          if (option.disabled) return;
+          ready.disconnect();
+          backend.value = "threert";
+          backend.dispatchEvent(new Event("change"));
+        });
+        ready.observe(option, { attributes: true, attributeFilter: ["disabled"] });
+        document.addEventListener("keydown", event => {
+          if (event.key === "Escape" && !document.querySelector("dialog[open]")) parent.postMessage("unistudio:close-preview", "*");
+        });
+      </script></body>`);
+      return response.end(embedded);
+    }
+    if (evidenceRoute) {
       const run = await loadRun(evidenceRoute[1]);
       const branch = run?.branches?.find(item => item.id === evidenceRoute[2]);
       if (!branch || branch.sourcePhase === branch.targetPhase) throw error("回溯记录未找到", 404);
