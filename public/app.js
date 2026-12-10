@@ -46,6 +46,11 @@ let startingExport = false;
 let exportMessage = "";
 let selectedSceneRegion;
 const runKey = "unistudio-run";
+const assetExtensions = new Set($("files").accept.split(","));
+const videoExtensions = new Set([".mp4", ".mov", ".webm", ".mkv"]);
+const maxReferenceViews = 6;
+let videoReview = { confirmed: false, note: "" };
+let submitting = false;
 
 function node(tag, className, text) {
   const element = document.createElement(tag);
@@ -79,6 +84,7 @@ function paintIcon(element) {
     spark: [[[11, 2], [13.5, 8.5], [20, 11], [13.5, 13.5], [11, 20], [8.5, 13.5], [2, 11], [8.5, 8.5], [11, 2]]],
     model: [[[11, 2], [19, 6.5], [19, 15.5], [11, 20], [3, 15.5], [3, 6.5], [11, 2]], [[3, 6.5], [11, 11], [19, 6.5]], [[11, 11], [11, 20]]],
     photo: [[[3, 4], [19, 4], [19, 18], [3, 18], [3, 4]], [[3, 15], [8, 10], [13, 15], [16, 12], [19, 15]], [[14, 7], [15, 7]]],
+    video: [[[3, 4], [19, 4], [19, 18], [3, 18], [3, 4]], [[9, 8], [14, 11], [9, 14], [9, 8]]],
     hand: [[[6, 11], [6, 7], [8, 6], [9, 11], [9, 4], [11, 3], [12, 10], [12, 4], [14, 4], [15, 10], [15, 6], [17, 6], [18, 13], [15, 19], [9, 19], [4, 13], [4, 11], [6, 11]]],
   };
   if (simple[glyph]) simple[glyph].forEach(points => lines(...points));
@@ -280,7 +286,7 @@ new ResizeObserver(wire).observe(graph);
 new ResizeObserver(() => { if (initial) frame(); }).observe(canvas);
 
 canvas.addEventListener("wheel", event => {
-  if (event.target.closest("textarea, .agent-content, .card-details") && !event.ctrlKey && !event.metaKey) return;
+  if (event.target.closest("textarea, .agent-content, .card-details, .video-review-body") && !event.ctrlKey && !event.metaKey) return;
   const geometry = event.target.closest(".geometry-cards");
   if (geometry && geometry.scrollHeight > geometry.clientHeight && !event.shiftKey && !event.ctrlKey && !event.metaKey) return;
   event.preventDefault();
@@ -336,7 +342,7 @@ function ports(card) {
 function previewModule() { return demoModule ??= import("/preview.js"); }
 function media({ url, sample, kind }, label) {
   const element = node("div", "media");
-  if (url && kind !== "model") {
+  if (url && kind !== "model" && kind !== "video") {
     const image = node("img");
     image.src = url;
     image.alt = label;
@@ -355,6 +361,16 @@ function media({ url, sample, kind }, label) {
   } else element.append(icon(kind || "model"));
   return element;
 }
+
+function imagePreviewButton(evidence, content, className = "media-button", label = `查看大图 · ${evidence.title}`) {
+  const control = button("", () => inspect(evidence), `image-preview-button ${className}`);
+  control.setAttribute("aria-label", label);
+  control.setAttribute("aria-haspopup", "dialog");
+  control.title = "查看大图";
+  control.append(content);
+  return control;
+}
+
 function previewBadge(evidence) {
   const label = `打开 3D 预览 · ${evidence.title}`;
   const launch = button("", () => inspect(evidence), "preview-launch");
@@ -372,23 +388,28 @@ function detailsTrigger(control) {
   return control;
 }
 
-function tile({ name, subtitle, url, model, sample, kind = "model", empty, detail, onClick, nodeId, unavailable, baseline, wired = true, key, viewer }) {
+function tile({ name, subtitle, url, model, sample, kind = "model", empty, detail, onClick, nodeId, unavailable, baseline, wired = true, key, viewer, downloadName }) {
   const card = node("article", `node tile${empty ? " empty" : ""}`);
   const imageOnly = kind === "photo" && !model && !baseline && !unavailable && Boolean(url || sample);
+  const video = kind === "video" ? url : undefined;
   const evidence = { title: name, note: detail || subtitle, image: kind === "photo" ? url : undefined, model, sample, nodeId, unavailable, baseline, viewer };
-  const activate = imageOnly ? () => inspect({ title: name, note: subtitle, image: url, imageSample: sample }) :
+  const activate = imageOnly || video ? () => inspect({ title: name, note: subtitle, image: imageOnly ? url : undefined, imageSample: sample, video, downloadName }) :
     () => openCardDetails({ key }, true);
   const face = button("", onClick ?? activate, "tile-trigger");
   face.setAttribute("aria-label", name);
-  face.append(media({ url, sample, kind }, name), node("strong", "tile-name", name), node("span", "tile-meta", subtitle));
+  const thumbnail = media({ url, sample, kind }, name);
+  if (kind === "photo" && url && !imageOnly) {
+    card.append(imagePreviewButton({ title: name, note: subtitle, image: url }, thumbnail));
+  } else face.append(thumbnail);
+  face.append(node("strong", "tile-name", name), node("span", "tile-meta", subtitle));
   card.append(face);
-  if (imageOnly) face.setAttribute("aria-haspopup", "dialog");
+  if (imageOnly || video) face.setAttribute("aria-haspopup", "dialog");
   else if (key) {
     card.dataset.detailKey = key;
     card.previewEvidence = evidence;
     detailsTrigger(face);
   }
-  if (key || imageOnly) {
+  if (key || imageOnly || video) {
     card.addEventListener("click", event => {
       if (event.target.closest("button, a, .card-details")) return;
       event.stopPropagation();
@@ -415,7 +436,7 @@ async function pluginViewerUrl(path) {
   }
 }
 
-function inspect({ title, note, image, imageSample, model, sample, views = [], nodeId, baseline, delivery, viewer }) {
+function inspect({ title, note, image, imageSample, video, model, sample, views = [], nodeId, baseline, delivery, viewer, downloadName }) {
   const dialog = $("inspector");
   const target = $("detail-body");
   const help = $("preview-help");
@@ -425,6 +446,27 @@ function inspect({ title, note, image, imageSample, model, sample, views = [], n
   const actions = $("detail-actions");
   actions.hidden = false;
   actions.replaceChildren();
+  if (video) {
+    resetInspectionView();
+    help.hidden = true;
+    const player = node("video");
+    player.controls = true;
+    player.playsInline = true;
+    player.preload = "metadata";
+    player.setAttribute("aria-label", title);
+    player.addEventListener("error", () => {
+      if (player.isConnected) target.replaceChildren(node("p", "", "浏览器无法播放此视频，可以下载原视频查看。"));
+    });
+    player.src = video;
+    const download = node("a", "quiet", "下载原视频");
+    download.href = video;
+    download.download = downloadName ?? title;
+    actions.append(download);
+    target.replaceChildren(player);
+    closePreview = () => player.pause();
+    if (!dialog.open) dialog.showModal();
+    return;
+  }
   let modelPreview;
   const fit = button("适应模型", () => modelPreview?.fit());
   const renderCamera = button("回到渲染视角", () => modelPreview?.resetCamera?.());
@@ -530,6 +572,16 @@ function fileLabel(asset) {
   return `${format} · ${size}`;
 }
 
+const videoAsset = asset => videoExtensions.has(asset.extension);
+const videoCopySuffix = /\s+\([1-9]\d*\)(?=\.[^.]+$)/;
+function assetDisplayName(asset) {
+  if (!videoAsset(asset)) return asset.name;
+  const name = asset.name.replace(videoCopySuffix, "");
+  const ambiguous = name !== asset.name && assets.some(other => other !== asset && videoAsset(other) &&
+    other.name.replace(videoCopySuffix, "") === name);
+  return ambiguous ? asset.name : name;
+}
+
 function assetRow() {
   const group = node("section", "row group");
   const cards = node("div", "cards");
@@ -543,23 +595,164 @@ function assetRow() {
       cards.append(tile({ name: "添加资产", subtitle: "可用槽位", kind: "plus", empty: true, onClick: () => $("files").click() }));
     } else {
       const model = asset.extension === ".glb";
-      const card = tile({ name: asset.name, subtitle: fileLabel(asset), url: model ? undefined : asset.url, model: model ? asset.url : undefined,
-        sample: asset.sample, kind: model ? "model" : "photo", key: `input:${index}:${asset.url ?? asset.name}` });
+      const name = assetDisplayName(asset);
+      const card = tile({ name, subtitle: fileLabel(asset), url: model ? undefined : asset.url, model: model ? asset.url : undefined,
+        sample: asset.sample, kind: model ? "model" : videoAsset(asset) ? "video" : "photo", downloadName: asset.name,
+        key: `input:${index}:${asset.url ?? asset.name}` });
       if (!state && !example) {
         const wrap = node("div", "asset-wrap");
         const remove = button("×", () => {
+          if (submitting) return;
           URL.revokeObjectURL(asset.url);
           assets.splice(index, 1);
+          videoReview.confirmed = false;
+          if (!asset.sampling) discardVideo(asset.videoId);
           render();
           if (!assets.length) { initial = true; frame(); }
         }, "remove");
-        remove.setAttribute("aria-label", `移除 ${asset.name}`);
+        remove.setAttribute("aria-label", `移除 ${name}`);
         wrap.append(card, remove);
         cards.append(wrap);
       } else cards.append(card);
     }
   }
   group.append(cards, node("div", "asset-summary", `输入资产 · ${assets.length} 份`));
+  return group;
+}
+
+const imageCount = () => assets.filter(asset => !videoAsset(asset) && asset.extension !== ".glb").length;
+const videoFrameLimit = () => maxReferenceViews - imageCount();
+const selectedVideoFrames = (videos = assets) => videos.flatMap(asset => state ? asset.frames ?? [] :
+  (asset.frames ?? []).filter(frame => asset.selectedFrameIds?.includes(frame.frameId)).map(frame => ({ ...frame, name: assetDisplayName(asset) })));
+
+function primaryVideoFrame(frames) {
+  if (imageCount()) return undefined;
+  const id = state ? state.videoReview?.primaryFrameId : videoReview.primaryFrameId;
+  return frames.find(frame => frame.frameId === id)?.frameId ?? frames[0]?.frameId;
+}
+
+const timestampLabel = seconds => `${Number(seconds.toFixed(3))} 秒`;
+
+function videoReferenceRow(videos, previous) {
+  const group = node("section", "row group");
+  const card = ports(node("article", "node video-review"));
+  const selected = selectedVideoFrames(videos);
+  const primary = primaryVideoFrame(selected);
+  const readOnly = Boolean(state || videoReview.confirmed);
+  const ready = videos.every(asset => asset.frames?.length && !asset.sampling);
+  const heading = node("div", "video-review-heading");
+  heading.append(node("h2", "", "视频参考视角"), node("span", "", readOnly ? `已确认 ${selected.length} 张` :
+    `已选 ${selected.length} / ${videoFrameLimit()} 张`));
+  card.append(heading);
+  if (!readOnly) card.append(node("p", "", "选用要用于构图的画面。也可以按时间点重新提取。"));
+
+  const body = node("div", "video-review-body");
+  const scrollTop = previous?.querySelector(".video-review-body")?.scrollTop;
+  if (scrollTop) requestAnimationFrame(() => { body.scrollTop = scrollTop; });
+  for (const asset of videos) {
+    const section = node("section", "video-review-file");
+    const name = assetDisplayName(asset);
+    section.append(node("h3", "", name));
+    const status = node("p", asset.sampleError ? "problem" : "", asset.sampling ? "正在提取画面……" : asset.sampleError || "");
+    status.setAttribute("role", asset.sampleError ? "alert" : "status");
+    if (status.textContent) section.append(status);
+    const frames = (asset.frames ?? []).filter(frame => !readOnly || selected.some(item => item.frameId === frame.frameId));
+    if (frames.length) {
+      const grid = node("div", "video-frame-grid");
+      for (const { frameId, timestampSeconds, url } of frames) {
+        const isSelected = selected.some(frame => frame.frameId === frameId);
+        const time = timestampLabel(timestampSeconds);
+        const frame = tile({ name: time, subtitle: frameId === primary ? "主视角" : "", url, kind: "photo", wired: false });
+        frame.classList.toggle("selected-video-frame", isSelected);
+        if (!readOnly) {
+          const pick = button(isSelected ? "已选" : "选用", event => {
+            asset.selectedFrameIds = isSelected ? asset.selectedFrameIds.filter(id => id !== frameId) : [...asset.selectedFrameIds, frameId];
+            const restoreFocus = event.currentTarget === document.activeElement;
+            render();
+            if (restoreFocus) rows.querySelector(`[data-video-pick="${frameId}"]`)?.focus({ preventScroll: true });
+          }, "quiet video-frame-pick");
+          pick.dataset.videoPick = frameId;
+          pick.setAttribute("aria-label", `选用 ${name}的 ${time}画面`);
+          pick.setAttribute("aria-pressed", String(isSelected));
+          pick.disabled = asset.sampling || (!isSelected && selected.length >= videoFrameLimit());
+          frame.append(pick);
+        }
+        grid.append(frame);
+      }
+      section.append(grid);
+    } else if (readOnly) section.append(node("p", "", "未选用此视频的画面"));
+
+    if (!readOnly && !asset.sampling) {
+      if (asset.frames) {
+        const form = node("form", "video-time-form");
+        const label = node("label", "", "时间点（秒）");
+        const input = node("input");
+        input.placeholder = "例如 2.5, 10, 18";
+        input.value = asset.timestamps ?? "";
+        input.maxLength = 160;
+        input.required = true;
+        input.oninput = () => { asset.timestamps = input.value; };
+        label.append(input);
+        const submit = node("button", "quiet", "按时间点重取");
+        submit.type = "submit";
+        form.append(label, submit);
+        form.onsubmit = event => {
+          event.preventDefault();
+          const entries = input.value.trim().split(/[，、,\s]+/);
+          input.setCustomValidity(entries.length <= 12 && entries.every(entry => /^\d+(?:\.\d+)?$/.test(entry) && Number.isFinite(Number(entry)))
+            ? "" : "请输入 1–12 个非负秒数，用逗号分隔。");
+          if (!input.reportValidity()) return;
+          input.blur();
+          void sampleVideoAsset(asset, entries.map(Number));
+        };
+        input.addEventListener("input", () => input.setCustomValidity(""));
+        section.insertBefore(form, section.querySelector(".video-frame-grid"));
+      } else section.append(button("重试抽帧", () => void sampleVideoAsset(asset)));
+    }
+    body.append(section);
+  }
+  card.append(body);
+
+  if (readOnly) {
+    const note = state ? state.videoReview?.note : videoReview.note;
+    if (note) card.append(node("p", "video-review-note", note));
+    if (!state) {
+      const actions = node("div", "action-line video-review-actions");
+      const adjust = button("调整参考视角", () => { videoReview.confirmed = false; render(); });
+      const start = button(submitting ? "正在启动 Agent…" : "启动 Agent", () => composer.requestSubmit(), "primary video-review-start");
+      adjust.disabled = start.disabled = submitting;
+      actions.append(adjust, start);
+      card.append(actions);
+    }
+  } else {
+    if (primary) {
+      const label = node("label", "", "主视角");
+      const choices = node("select");
+      choices.setAttribute("aria-label", "主视角");
+      for (const frame of selected) choices.add(new Option(`${frame.name} · ${timestampLabel(frame.timestampSeconds)}`, frame.frameId));
+      choices.value = primary;
+      choices.onchange = () => { videoReview.primaryFrameId = choices.value; render(); };
+      label.append(choices);
+      card.append(label);
+    }
+    const label = node("label", "", "视角调整要求（可选）");
+    const note = node("textarea");
+    note.value = videoReview.note;
+    note.maxLength = 2000;
+    note.placeholder = "例如，希望补充从入口看向室内的角度";
+    note.oninput = () => { videoReview.note = note.value; };
+    label.append(note);
+    const confirm = button("确认参考视角", () => {
+      videoReview = { confirmed: true, primaryFrameId: primary, note: note.value.trim() };
+      note.blur();
+      render();
+      savedRows.get("video-references")?.element.querySelector(".video-review-start")?.focus({ preventScroll: true });
+    }, "primary");
+    confirm.disabled = !ready || !selected.length || selected.length > videoFrameLimit();
+    card.append(label, confirm);
+  }
+  group.append(card);
+  group.addEventListener("focusout", () => requestAnimationFrame(render));
   return group;
 }
 
@@ -608,7 +801,14 @@ function workflowActivity(stage = selectedStage()) {
     return hasGlb(stage) ? { kind: "done", text: "已交付" } : { kind: "waiting", text: "待导出" };
   }
   const reply = !example && state.connected;
-  return { kind: "waiting", reply, text: reply ? "等待你的回复" : "等待继续" };
+  if (!reply) return { kind: "waiting", text: "等待继续" };
+  const answer = agentText(state.text);
+  const asksUser = /[？?]\s*$|(?:^|\n|[。！])\s*(?:请(?:明确)?确认|请回复|需要你确认|需要你回复)/m.test(answer);
+  const revision = stage?.revision;
+  const resumeRevision = !asksUser && revision?.active &&
+    (stage.status === "review" || stage.status === "edit" && revision.spent < revision.budget);
+  return { kind: "waiting", reply: !resumeRevision, asksUser, resumeRevision,
+    text: asksUser ? "等待你的回复" : resumeRevision ? "可继续本次修订" : "Agent 已暂停" };
 }
 
 function activityBadge(activity, className = "phase-state") {
@@ -704,7 +904,22 @@ function sceneMap(regions, layout) {
   return figure;
 }
 
-function agentUnderstanding() {
+function sceneUnderstandingImage() {
+  const lane = laneStages() ?? {};
+  for (const phase of Object.keys(stages).reverse()) {
+    const stage = lane[phase];
+    const image = stage?.render || stage?.views?.find(view => view.name === "review-main.png")?.url;
+    if (image) return { image, title: `主视角渲染 · ${stages[phase]}` };
+  }
+  const reference = assets.find(asset => asset.url && !videoAsset(asset) && asset.extension !== ".glb");
+  if (reference) return { image: reference.url, title: "主参考图" };
+  const frames = selectedVideoFrames();
+  const primaryId = primaryVideoFrame(frames);
+  const primary = frames.find(frame => frame.frameId === primaryId);
+  if (primary?.url) return { image: primary.url, title: `主参考帧 · ${timestampLabel(primary.timestampSeconds)}` };
+}
+
+function agentUnderstanding(preview) {
   const content = node("div", "agent-content");
   const plan = state.understanding;
   const summary = agentText(plan?.summary);
@@ -712,7 +927,24 @@ function agentUnderstanding() {
   content.append(node("h3", "", "场景理解"));
   if (summary) appendAgentText(content, summary);
   const map = plan?.regions?.length && sceneMap(plan.regions, plan.layout);
-  if (map) content.append(map);
+  if (preview) {
+    const figure = node("figure", "agent-layout");
+    const image = node("img");
+    image.alt = preview.title;
+    image.loading = "lazy";
+    figure.append(node("figcaption", "", preview.title), imagePreviewButton(preview, image, "agent-scene-image"));
+    content.append(figure);
+    const annotations = map && node("details", "scene-annotations");
+    if (annotations) {
+      annotations.append(node("summary", "", "查看构图标注"), map);
+      content.append(annotations);
+    }
+    image.addEventListener("error", () => {
+      figure.hidden = true;
+      if (annotations) annotations.open = true;
+    });
+    image.src = preview.image;
+  } else if (map) content.append(map);
   const objectNames = (plan?.objects ?? (state.stages.geometry?.objects ?? []).map(item => item.label)).map(agentText).filter(Boolean);
   if (!map && objectNames.length) {
     const list = node("div", "scene-objects");
@@ -732,7 +964,7 @@ function agentUnderstanding() {
   }
   if (relations.childElementCount) content.append(node("h3", "", "对象关系"), relations);
   if (note && note !== summary) {
-    if (summary || map || objectNames.length || relations.childElementCount) content.append(node("h3", "", "Agent 回复"));
+    if (summary || preview || map || objectNames.length || relations.childElementCount) content.append(node("h3", "", "Agent 回复"));
     appendAgentText(content, note);
   } else if (content.childElementCount === 1) content.append(node("p", "", "等待 Agent 提供场景描述"));
   return content;
@@ -764,7 +996,7 @@ function appendPermission(container, actions, permission) {
   }
 }
 
-function agentRow() {
+function agentRow(preview) {
   const group = node("section", "row");
   const card = node("article", "node agent");
   card.setAttribute("aria-label", "Agent 状态");
@@ -778,12 +1010,12 @@ function agentRow() {
   if (state.busy || !state.phase) markForming(card, activity);
   const finished = currentStage?.purpose === "delivery" && hasGlb(currentStage);
   let message = "正在理解任务";
-  if (!example && !state.busy && !state.phase) message = "可以回复 Agent";
+  if (!example && !state.busy && !state.phase) message = activity.asksUser ? "请查看 Agent 的问题" : "可以给 Agent 发消息";
   if (state.phase) message = `当前阶段 · ${phase}`;
   if (finished) message = "已生成交付产物";
   name.append(node("span", "stage-subtitle", message));
   title.append(icon("spark", "stamp"), name, activityBadge(activity, "agent-phase"));
-  disclosure.append(title, agentUnderstanding());
+  disclosure.append(title, agentUnderstanding(preview));
   card.append(disclosure);
   const budget = budgetDisplay(currentStage);
   if (budget) card.append(budget);
@@ -929,7 +1161,7 @@ function geometryRow(stage, structuralPreview, activity, open, previous, origina
     frame.append(cards);
     const scrollTop = previous?.querySelector(".geometry-cards")?.scrollTop;
     if (scrollTop) requestAnimationFrame(() => { cards.scrollTop = scrollTop; });
-  } else frame.append(node("p", "geometry-empty", "等待首个资产开始生成"));
+  } else frame.append(node("p", "geometry-empty", stage.revision?.active ? "本次修订基于现有几何" : "等待首个资产开始生成"));
   group.append(ports(frame));
   return group;
 }
@@ -948,9 +1180,21 @@ const phaseDescription = {
   final: "查看交付预览和可下载的场景文件。",
   planning_patch: "审阅回溯修订所需的规划变更。",
 };
+const isMaterialStage = phase => phase === "materials_base" || phase === "materials";
+function materialDiagnostic(stage) {
+  if (isMaterialStage(stage.phase)) {
+    return stage.attachments?.find(asset => asset.name === `iteration-${stage.iteration}-material-diagnostic.png` && asset.url);
+  }
+}
+
 function stageEvidence(stage, structure) {
+  const diagnostic = materialDiagnostic(stage);
+  const views = diagnostic && stage.render
+    ? [{ name: "场景渲染图", url: stage.render }, ...(stage.views ?? [])]
+    : stage.views;
   return { title: stages[stage.phase], note: stage.iteration === undefined ? undefined : `第 ${stage.iteration} 版`,
-    image: stage.render, model: structure?.glb ?? stage.glb, sample: stage.sample, views: stage.views, files: stage.files,
+    image: diagnostic?.url ?? stage.render, primaryLabel: diagnostic && "中性光材质检查",
+    model: structure?.glb ?? stage.glb, sample: stage.sample, views, files: stage.files,
     delivery: stage.phase === "final" && stage.purpose === "delivery" && stage.glb ?
       { iteration: stage.iteration, assets: stage.previewAssets } : undefined };
 }
@@ -965,8 +1209,11 @@ function stageRow(stage, activity, open, key, lane) {
   const { phase } = stage;
   const group = node("section", "row");
   const card = node("article", `node phase${activity ? " current" : ""}`);
-  const hasPreview = stage.render || stage.glb || stage.sample;
-  const subtitle = hasPreview ? `${sampleLabel[phase]} · 第 ${stage.iteration} 版` :
+  const evidence = stageEvidence(stage);
+  const image = evidence.image || stage.views?.find(view => view.name === "review-main.png")?.url;
+  const previewLabel = evidence.primaryLabel ?? (isMaterialStage(phase) && image ? "场景渲染图" : sampleLabel[phase]);
+  const hasPreview = image || stage.glb || stage.sample;
+  const subtitle = hasPreview ? `${previewLabel} · 第 ${stage.iteration} 版` :
     phase === "planning_patch" ? "审阅规划补丁" : "预览生成后将在这里显示";
   stageHeading(card, phase === "composition" ? "model" : "photo", stages[phase], subtitle,
     activity ?? { kind: "done", text: "已完成" }, open, key);
@@ -977,11 +1224,17 @@ function stageRow(stage, activity, open, key, lane) {
   }
   if (hasPreview) {
     const mediaFrame = node("div", "card-preview");
-    const preview = detailsTrigger(button("", open, "media-button"));
-    preview.setAttribute("aria-label", `查看${sampleLabel[phase]}`);
-    preview.append(media({ url: stage.render, sample: stage.sample, kind: "photo" }, sampleLabel[phase]));
+    const thumbnail = media({ url: image, sample: stage.sample, kind: "photo" }, previewLabel);
+    const label = `查看${previewLabel}`;
+    const preview = image || stage.sample
+      ? imagePreviewButton({ title: evidence.primaryLabel ?? evidence.title, note: evidence.note, image, imageSample: stage.sample }, thumbnail, "media-button", label)
+      : detailsTrigger(button("", open, "media-button"));
+    if (!image && !stage.sample) {
+      preview.setAttribute("aria-label", label);
+      preview.append(thumbnail);
+    }
     mediaFrame.append(preview);
-    if (stage.glb || stage.sample) mediaFrame.append(previewBadge({ ...stageEvidence(stage), viewer: stageViewer(stage, lane) }));
+    if (stage.glb || stage.sample) mediaFrame.append(previewBadge({ ...evidence, viewer: stageViewer(stage, lane) }));
     card.append(mediaFrame);
   }
   group.append(ports(card));
@@ -1049,6 +1302,20 @@ function appendStageActions(card, stage, activity) {
   const actions = node("div", "action-line");
   let records;
   if (activity?.reply) appendAgentReply(actions);
+  if (activity?.resumeRevision) {
+    card.append(node("p", "difference-meta", "Agent 会在已授权的范围和剩余轮数内继续，完成后提交检查结果。"));
+    const resume = button("继续本次修订", () => {
+      if (resume.disabled || state.busy) return;
+      resume.disabled = true;
+      const text = [
+        `继续已授权的${stages[stage.phase]}修订并完成复核。先用 scene_get 核对当前阶段和第 ${stage.iteration} 版是否仍对应此修订，再按现有授权范围和剩余轮数执行。`,
+        "先检查现有结果，只修正仍有差异的项目，按工作流提交复核证据。",
+        "需要新的授权或必须由用户决定时，明确说明要用户确认什么，并在回复最后提出问题。",
+      ].join("\n");
+      void act({ action: "message", text }).finally(() => { resume.disabled = false; });
+    }, "primary");
+    actions.append(resume);
+  }
   if (stage.ready && activity) {
     if (stage.decision) {
       const explanation = reviewSummary(stage);
@@ -1075,7 +1342,15 @@ function appendStageActions(card, stage, activity) {
         state.text = "已完成 1 轮示例修订，可以审阅白模。";
         render();
       }, "primary"));
-    } else actions.append(modify, confirm);
+    } else {
+      const assessment = reviewAssessment(stage);
+      if (assessment && state.connected) {
+        const iterate = button("按评估反馈修改", () => showFeedback(actions, stage, assessment));
+        iterate.disabled = confirm.disabled;
+        actions.append(iterate);
+      }
+      actions.append(modify, confirm);
+    }
   }
   if (!example && stage.purpose === "delivery" && activity && !hasGlb(stage)) {
     const resume = button(exporting(stage) ? "正在导出" : "继续导出", () => void retryExport(stage), "primary");
@@ -1086,16 +1361,22 @@ function appendStageActions(card, stage, activity) {
   if (records) card.append(records);
 }
 
-function showFeedback(actions, stage) {
+function showFeedback(actions, stage, assessment) {
   const previous = [...actions.childNodes];
   const form = node("form", "feedback-form");
-  const field = node("input");
-  field.required = true;
-  field.maxLength = 4000;
-  field.placeholder = "例如，从主参考图看，把右侧的物体往左移一点";
-  const fieldLabel = node("label", "", "修改要求");
-  fieldLabel.append(field);
-  form.append(fieldLabel);
+  let field;
+  if (assessment) {
+    const source = `Agent 会按第 ${assessment.iteration} 版的评估反馈继续迭代，完成后停下来等你审阅。`;
+    form.append(node("p", "", source));
+  } else {
+    field = node("input");
+    field.required = true;
+    field.maxLength = 4000;
+    field.placeholder = "例如，从主参考图看，把右侧的物体往左移一点";
+    const fieldLabel = node("label", "", "修改要求");
+    fieldLabel.append(field);
+    form.append(fieldLabel);
+  }
 
   const needsBudget = stage.modification === "scoped" || stage.modification === "grant";
   let round;
@@ -1106,6 +1387,7 @@ function showFeedback(actions, stage) {
     round.min = 1;
     round.max = 8;
     round.required = true;
+    if (assessment) round.value = "1";
     roundLabel.append(round);
     form.append(roundLabel, node("p", "", stage.modification === "scoped"
       ? "填写 1–8 轮。Agent 会列出受影响的对象，确认范围和轮数后开始修订。"
@@ -1114,20 +1396,24 @@ function showFeedback(actions, stage) {
     form.append(node("p", "", `本阶段还可修改 ${stage.decision.remainingRounds} 轮。`));
   }
   const controls = node("div", "feedback-controls");
-  const submit = node("button", "primary", stage.modification === "scoped" ? "提交修订提议" : "提交修改");
+  const submit = node("button", "primary", stage.modification === "scoped" ? "提交修订提议" :
+    assessment ? "开始迭代" : "提交修改");
   submit.type = "submit";
   controls.append(button("取消", () => actions.replaceChildren(...previous)), submit);
   form.append(controls);
   form.onsubmit = event => {
     event.preventDefault();
-    if (!field.value.trim()) { field.focus(); return; }
-    field.blur();
+    if (submit.disabled || state.busy) return;
+    if (field && !field.value.trim()) { field.focus(); return; }
+    const feedback = assessment ? assessmentFeedback(stage, assessment) : field.value;
+    field?.blur();
     round?.blur();
     submit.disabled = true;
-    void review(stage, false, field.value, round?.valueAsNumber).finally(() => { submit.disabled = false; });
+    void review(stage, false, feedback, round?.valueAsNumber).finally(() => { submit.disabled = false; });
   };
   actions.replaceChildren(form);
-  field.focus();
+  if (assessment && !needsBudget) form.requestSubmit();
+  else (field ?? round).focus();
 }
 
 function syncRow(key, data, create) {
@@ -1136,7 +1422,7 @@ function syncRow(key, data, create) {
   if (entry?.signature === signature) return entry.element;
   if (entry?.element.contains(document.activeElement) && document.activeElement.matches("input, textarea")) return entry.element;
   const element = create(entry?.element);
-  for (const disclosure of element.querySelectorAll(".agent-details, .agent-budgets")) {
+  for (const disclosure of element.querySelectorAll(".agent-details, .agent-budgets, .scene-annotations")) {
     const previous = entry?.element.querySelector(`.${disclosure.className}`);
     disclosure.open = Boolean(previous?.open);
     const scrollTop = previous?.lastElementChild.scrollTop;
@@ -1151,6 +1437,7 @@ function syncRow(key, data, create) {
   return element;
 }
 
+const assessmentTitle = "阶段评估";
 const heatmapTitle = "热力图差异对比";
 const heatmapDescription = "从左到右依次是参考图、场景渲染和差异热力图。红色表示亮度或高光差异，绿色表示细节缺失，蓝色表示暗部或饱和度差异。";
 const gapLayers = { plan_asset: "资产规划", macro_geometry: "几何", macro_composition: "构图", macro_structure: "场景结构",
@@ -1161,6 +1448,40 @@ const hotspotReasons = { missing_highlight: "高光不足", excess_highlight: "�
 const referenceLabel = key => key === "reference" ? "主参考图" : `参考图 ${key.split("-").at(-1)}`;
 function heatmapRefs(stage) {
   return Object.entries(stage.comparison?.views ?? {}).sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }));
+}
+
+function hasAssessmentFindings(differences) {
+  return Boolean(differences?.gaps?.length || differences?.measurements?.length);
+}
+
+function reviewAssessment(stage) {
+  if (!stage.decision) return;
+  const iteration = stage.decision.reviewedIteration ?? stage.iteration;
+  const differences = stage.differences?.iteration === iteration ? stage.differences : undefined;
+  const references = stage.comparison?.iteration === iteration ? heatmapRefs(stage) : [];
+  if (references.length || hasAssessmentFindings(differences)) return { iteration, differences, references };
+}
+
+function assessmentFeedback(stage, assessment) {
+  const prefix = `/api/runs/${state.id}/previews/`;
+  const references = assessment.references.map(([reference, url]) => {
+    const file = typeof url === "string" && url.startsWith(prefix) ? url.slice(prefix.length) : "";
+    return /^[a-f0-9]{64}\.png$/.test(file) ? `${reference}（工作区归档 ./${file}）` : reference;
+  });
+  const observations = (assessment.differences?.gaps ?? []).map(gap =>
+    [gap.reference && referenceLabel(gap.reference), agentText(gap.observation), gap.correction && `建议：${agentText(gap.correction)}`]
+      .filter(Boolean).join(" · "));
+  const measurements = (assessment.differences?.measurements ?? []).map(check =>
+    [check.reference && referenceLabel(check.reference), agentText(check.label), "投影检查未通过"].filter(Boolean).join(" · "));
+  return [
+    `请按第 ${assessment.iteration} 版阶段评估反馈继续迭代${stages[stage.phase]}。`,
+    assessment.iteration !== stage.iteration &&
+      `Studio 当前展示第 ${stage.iteration} 版检查点。第 ${assessment.iteration} 版是最近一次评估的对象，核对最新场景状态和实际编辑基线后再修改。`,
+    references.length > 0 && `评估视角：${references.join("、")}。先查看对应的评估归档，再用 scene_get 的 images=global_diff 和对应 referenceName 检查场景的参考图、配对渲染和差异。`,
+    "只修正当前阶段能处理的差异，保留已通过的对象、构图和其他视角。需要回溯其他阶段或扩大授权时，先提出建议并等待确认。",
+    "在已授权轮数内修改并重新渲染，使用同一组视角复查。按阶段规则提交审阅，说明改善和剩余差异，然后等待用户决定。",
+    ...observations, ...measurements,
+  ].filter(Boolean).join("\n").slice(0, 4000);
 }
 
 function comparisonEvidence(stage, branch) {
@@ -1345,7 +1666,7 @@ function appendInlineEvidence(panel, evidence, showImage) {
     const image = node("img", "inline-evidence-image");
     image.src = current.url;
     image.alt = current === choices[0] ? evidence.title : labels[current.name] ?? current.name;
-    panel.append(image);
+    panel.append(imagePreviewButton({ title: image.alt, note: evidence.note, image: current.url }, image));
   } else if (evidence.unavailable && !evidence.model && !evidence.sample) {
     panel.append(node("p", "difference-meta", evidence.unavailable));
   }
@@ -1396,10 +1717,10 @@ function syncWorkflowDetails() {
   const review = comparison && comparisonEvidence(stage, evidenceBranch);
   if (comparison) {
     const [[, image] = [], ...auxiliary] = heatmapRefs(review);
-    const iteration = evidenceBranch?.sourceIteration ?? review.comparison?.iteration;
+    const iteration = evidenceBranch?.sourceIteration ?? review.comparison?.iteration ?? review.differences?.iteration;
     evidence = { title: evidenceBranch && !image ? "回溯依据" : heatmapTitle,
       note: iteration === undefined ? undefined : `${stages[phase]}第 ${iteration} 版`, image, primaryLabel: "主参考图",
-      unavailable: !image ? (evidenceBranch?.evidence ? "此版本未保存热力图" :
+      unavailable: !image && !hasAssessmentFindings(review.differences) ? (evidenceBranch?.evidence ? "此版本未保存热力图" :
         evidenceBranch ? "热力图暂未加载" : "等待热力图生成") : undefined,
       views: auxiliary.map(([reference, url]) => ({ name: referenceLabel(reference), url })) };
   } else {
@@ -1416,11 +1737,14 @@ function syncWorkflowDetails() {
   const previousRecords = panel.querySelector(".review-records[open][data-review]");
   panel.replaceChildren();
   const head = node("div", "workflow-detail-head");
-  head.append(node("h3", "", comparison ? "对比详情" : "阶段详情"));
+  head.append(node("h3", "", comparison ? "评估详情" : "阶段详情"));
   if (activity && comparison && !evidenceBranch) head.append(activityBadge(activity));
   panel.append(head);
   if (evidence.note && (comparison || phase === "geometry")) panel.append(node("p", "difference-meta", evidence.note));
-  appendInlineEvidence(panel, evidence, comparison);
+  if (comparison && evidence.image) {
+    panel.append(node("h3", "", "热力图差异对比说明"), node("p", "difference-meta", heatmapDescription));
+  }
+  appendInlineEvidence(panel, evidence, comparison || Boolean(evidence.primaryLabel));
   if (evidenceBranch) {
     const authorization = node("section", "revision-evidence");
     authorization.append(node("h3", "", `本轮回溯到${stages[evidenceBranch.targetPhase]}`));
@@ -1429,10 +1753,8 @@ function syncWorkflowDetails() {
     if (evidenceBranch.evidence?.allowCameraEdit) authorization.append(node("p", "difference-meta", "包含相机调整"));
     panel.append(authorization);
   }
-  if (comparison) {
-    if (evidence.image) panel.append(node("p", "difference-meta", heatmapDescription));
-    appendDifferences(panel, review, evidenceBranch ? undefined : stage.recommendation);
-  } else panel.append(node("p", "", phaseDescription[phase]));
+  if (comparison) appendDifferences(panel, review, evidenceBranch ? undefined : stage.recommendation);
+  else panel.append(node("p", "", phaseDescription[phase]));
   if (description) for (const line of description) panel.append(node("p", "", line));
   if (revision) panel.append(button("查看回溯依据", () =>
     openWorkflowDetails({ lane: revision.sourceBranchId ?? "main", phase: revision.sourcePhase, comparison: true, evidenceId: revision.id })));
@@ -1446,7 +1768,7 @@ function syncWorkflowDetails() {
     const message = node("section", "workflow-message");
     messageBody = node("div", "workflow-message-body");
     appendAgentText(messageBody, answer);
-    message.append(node("h3", "", "Agent 消息"), messageBody);
+    message.append(node("h3", "", activity?.asksUser ? "Agent 的问题" : "Agent 消息"), messageBody);
     if (stage.ready && stage.decision && !comparison && !activity?.reply) {
       const more = node("details", "review-records");
       more.append(node("summary", "", "查看 Agent 原文"), messageBody);
@@ -1464,7 +1786,8 @@ function syncWorkflowDetails() {
   else appendStageActions(controls, stage, activity);
   if (controls.childElementCount) {
     const awaitingReview = !comparison && active && stage.ready && stage.decision && !permission;
-    controls.prepend(node("h3", "", comparison ? "回溯建议" : awaitingReview ? "确认这一版" : activity?.reply ? "回复 Agent" : "人工操作"));
+    controls.prepend(node("h3", "", comparison ? "回溯建议" : awaitingReview ? "确认这一版" : activity?.asksUser ? "回复 Agent" :
+      activity?.reply ? "给 Agent 发消息" : activity?.resumeRevision ? "下一步" : "人工操作"));
     if (awaitingReview) {
       const records = controls.querySelector(".review-records");
       if (records && previousRecords?.dataset.review === records.dataset.review) records.open = true;
@@ -1474,20 +1797,19 @@ function syncWorkflowDetails() {
   if (messageBody && activity?.reply) messageBody.scrollTop = messageBody.scrollHeight;
 }
 
-function heatmapRow(stage, open, branch, key) {
+function assessmentRow(stage, open, branch, key) {
   const group = node("section", "row");
   const card = node("article", "node phase comparison");
   const review = comparisonEvidence(stage, branch);
   const [[, image] = []] = heatmapRefs(review);
-  const title = branch && !image ? "回溯依据" : heatmapTitle;
-  const iteration = branch?.sourceIteration ?? review.comparison?.iteration;
-  const subtitle = iteration === undefined ? "等待热力图生成" : `第 ${iteration} 版 · ${image ? "参考图 / 渲染 / 热力图" : "审阅记录"}`;
+  const title = branch && !image ? "回溯依据" : assessmentTitle;
+  const iteration = branch?.sourceIteration ?? review.comparison?.iteration ?? review.differences?.iteration;
+  const subtitle = iteration === undefined ? "等待评估" : `第 ${iteration} 版评估`;
   stageHeading(card, "photo", title, subtitle, undefined, open, key);
   if (image) {
-    const preview = detailsTrigger(button("", open, "media-button"));
-    preview.append(media({ url: image, kind: "photo" }, "三栏对比：参考图、场景渲染和差异热力图"));
-    preview.setAttribute("aria-label", `查看${heatmapTitle}`);
-    card.append(preview);
+    const thumbnail = media({ url: image, kind: "photo" }, "三栏对比：参考图、场景渲染和差异热力图");
+    card.append(node("p", "assessment-heatmap-label", heatmapTitle),
+      imagePreviewButton({ title: heatmapTitle, note: subtitle, image }, thumbnail, "media-button", `查看${heatmapTitle}`));
   }
   if (branch) card.append(node("p", "backprop-target", `已回溯到${stages[branch.targetPhase]}`));
   else if (stage.recommendation) card.append(node("p", "backprop-target", `建议回溯到${stages[stage.recommendation.targetPhase]}`));
@@ -1629,11 +1951,15 @@ function render() {
     layout.push(element);
   }
   if (assets.length) place(syncRow("assets", { assets, locked: Boolean(state) }, assetRow), column++, 1, "main");
+  const videos = assets.filter(asset => videoAsset(asset) && (!state || asset.frames));
+  if (videos.length) place(syncRow("video-references", { videos, videoReview: state?.videoReview ?? videoReview,
+    locked: Boolean(state), images: imageCount(), submitting }, previous => videoReferenceRow(videos, previous)), column++, 1, "main");
   if (state) {
     const { phase, status, connected, busy, error, activity, text, permissions, stageBudgets, branches = [] } = state;
     const active = selectedStage();
+    const preview = sceneUnderstandingImage();
     const agent = syncRow("agent", { phase, status, connected, busy, error, activity, text, permissions, active, stageBudgets, progress,
-      understanding: state.understanding, geometry: state.stages.geometry?.objects }, agentRow);
+      understanding: state.understanding, geometry: state.stages.geometry?.objects, preview }, () => agentRow(preview));
     place(agent, column++, 1, "main");
     const main = { ...state.stages };
     for (const target of [...branches.map(branch => branch.targetPhase), active?.recommendation?.targetPhase]) {
@@ -1703,10 +2029,12 @@ function render() {
         if (historical && index === 0) element.dataset.round = lane;
         else delete element.dataset.round;
         place(element, x++, y, lane);
-        if (stage.attachments?.length) place(syncRow(`${key}-assets`, stage.attachments, () => {
+        const diagnostic = materialDiagnostic(stage);
+        const attachments = stage.attachments?.filter(asset => asset !== diagnostic);
+        if (attachments?.length) place(syncRow(`${key}-assets`, attachments, () => {
           const group = node("section", "row group");
           const cards = node("div", "cards");
-          for (const [index, asset] of stage.attachments.entries()) cards.append(tile({
+          for (const [index, asset] of attachments.entries()) cards.append(tile({
             name: asset.label, subtitle: "阶段预览", kind: "photo", url: asset.url, sample: asset.sample, key: `${key}:attachment:${index}`,
           }));
           group.append(cards);
@@ -1716,10 +2044,10 @@ function render() {
           item.sourcePhase !== item.targetPhase);
         function placeComparison(suffix, revision) {
           const comparisonKey = `${key}-comparison${suffix}`;
-          const heatmap = syncRow(comparisonKey, { comparison: stage.comparison,
+          const descriptor = { lane, phase: stage.phase, comparison: true, evidenceId: revision?.id, key: comparisonKey };
+          const heatmap = syncRow(comparisonKey, { comparison: stage.comparison, differences: stage.differences,
             recommendation: stage.recommendation, revisionId: revision?.id, evidence: revision?.evidence }, () =>
-            heatmapRow(stage, () => openWorkflowDetails({ lane, phase: stage.phase, comparison: true,
-              evidenceId: revision?.id, key: comparisonKey }, true), revision, comparisonKey));
+            assessmentRow(stage, () => openWorkflowDetails(descriptor, true), revision, comparisonKey));
           delete heatmap.dataset.feedbackTarget;
           if (revision) {
             heatmap.dataset.evidenceId = revision.id;
@@ -1728,10 +2056,10 @@ function render() {
           else if (current && stage.recommendation) pending = heatmap;
           place(heatmap, x++, y, lane);
         }
-        const liveComparison = current && stage.recommendation;
-        const version = stage.comparison?.iteration ?? stage.recommendation?.reviewedIteration ?? stage.iteration;
+        const liveComparison = current && (stage.recommendation || reviewAssessment(stage));
+        const version = stage.comparison?.iteration ?? stage.recommendation?.reviewedIteration ?? stage.differences?.iteration ?? stage.iteration;
         const primary = !liveComparison && history.find(item => item.sourceIteration === version);
-        if (stage.comparison || stage.recommendation || primary) placeComparison("", primary || undefined);
+        if (stage.comparison || stage.recommendation || hasAssessmentFindings(stage.differences) || primary) placeComparison("", primary || undefined);
         for (const revision of history) if (revision !== primary) placeComparison(`-${revision.id}`, revision);
       }
       if (historical) rounds.set(lane, { number: y, members: layout.slice(first) });
@@ -1755,10 +2083,11 @@ function render() {
   for (const child of [...rows.children]) if (!layout.includes(child)) child.remove();
   composer.classList.toggle("running", Boolean(state));
   prompt.readOnly = Boolean(state);
+  $("start").disabled = submitting || (!state && videos.length > 0 && !videoReview.confirmed);
+  $("review-video").hidden = Boolean(state) || !videos.length;
   $("file-count").textContent = assets.length ? `${assets.length}/4` : "";
   $("demo").hidden = Boolean(state);
   $("new").hidden = !state;
-  $("new").disabled = Boolean(state && !example && (state.busy || exporting(selectedStage())));
   $("follow").hidden = !state;
   $("project-name").textContent = example ? "高山木屋" : state ? state.prompt.trim().split("\n")[0] : "未命名场景";
   const connection = $("connection");
@@ -1773,23 +2102,82 @@ function problem(value) {
   $("problem").textContent = value || "";
   $("problem").hidden = !value;
 }
+function discardVideo(id) {
+  if (id) void fetch(`/api/video-inputs/${id}`, { method: "DELETE" }).catch(() => {});
+}
+
+function showVideoReferences() {
+  const group = savedRows.get("video-references")?.element;
+  if (!group) return;
+  if (canvas.clientWidth < 610) {
+    view.scale = Math.min(view.scale, (canvas.clientWidth - 34) / group.offsetWidth);
+    updateView();
+  }
+  locate(group);
+}
+
+async function sampleVideoAsset(asset, timestamps) {
+  if (asset.sampling) return;
+  asset.sampling = true;
+  asset.sampleError = "";
+  videoReview.confirmed = false;
+  render();
+  try {
+    if (asset.videoId) {
+      try {
+        const result = await api(`/api/video-inputs/${asset.videoId}`, post({ timestamps }));
+        asset.frames = result.frames;
+      } catch (cause) {
+        if (cause.status !== 404) throw cause;
+        asset.videoId = undefined;
+        asset.frames = undefined;
+      }
+    }
+    if (!asset.videoId) {
+      const { id, frames } = await api(`/api/video-inputs?name=${encodeURIComponent(asset.name)}`, { method: "POST", body: asset.file });
+      asset.videoId = id;
+      asset.frames = timestamps ? (await api(`/api/video-inputs/${id}`, post({ timestamps }))).frames : frames;
+    }
+    const remaining = videoFrameLimit() - selectedVideoFrames(assets.filter(item => item !== asset)).length;
+    const count = Math.max(0, Math.min(timestamps?.length ?? 3, remaining, asset.frames.length));
+    asset.selectedFrameIds = Array.from({ length: count }, (_, index) => asset.frames[Math.round(index *
+      (asset.frames.length - 1) / Math.max(1, count - 1))].frameId);
+  } catch (cause) {
+    asset.sampleError = cause.message;
+  } finally {
+    asset.sampling = false;
+    if (assets.includes(asset)) render();
+    else discardVideo(asset.videoId);
+  }
+}
+
 function addFiles(incoming) {
-  if (state || $("start").disabled) return;
+  if (state || submitting) return;
   let warning = "";
+  const videos = [];
   for (const file of incoming) {
     const extension = file.name.match(/\.[^.]+$/)?.[0].toLowerCase();
     if (assets.length >= 4) { warning = "最多添加 4 个文件"; break; }
-    if (![".png", ".jpg", ".jpeg", ".webp", ".glb"].includes(extension) || !file.size || file.size > 32 * 1024 * 1024) {
-      warning = "支持不超过 32 MB 的 PNG、JPG、WebP 和 GLB 文件";
+    if (!assetExtensions.has(extension) || !file.size || file.size > 32 * 1024 * 1024) {
+      warning = "支持 PNG、JPG、WebP、GLB、MP4、MOV、WebM 和 MKV，每个文件最大 32 MB。";
       continue;
     }
-    assets.push({ name: file.name, size: file.size, extension, file, url: URL.createObjectURL(file) });
+    const asset = { name: file.name, size: file.size, extension, file, url: URL.createObjectURL(file) };
+    assets.push(asset);
+    videoReview.confirmed = false;
+    if (videoAsset(asset)) videos.push(asset);
   }
   problem(warning);
   render();
-  if (initial && assets.length) requestAnimationFrame(() => { frame(true); initial = false; });
+  if (videos.length || initial && assets.length) requestAnimationFrame(() => {
+    if (videos.length && canvas.clientWidth < 610) showVideoReferences();
+    else frame(true);
+    initial = false;
+  });
+  for (const video of videos) void sampleVideoAsset(video);
 }
 $("attach").onclick = () => $("files").click();
+$("review-video").onclick = showVideoReferences;
 $("files").onchange = event => { addFiles(event.target.files); event.target.value = ""; };
 composer.addEventListener("dragover", event => {
   if (state || !event.dataTransfer.types.includes("Files")) return;
@@ -1855,6 +2243,12 @@ function accept(snapshot) {
   }
   if (branch && expandedCard?.phase === branch.sourcePhase && expandedCard.lane === (branch.sourceBranchId ?? "main")) {
     expandedCard = undefined;
+  }
+  if (snapshot.id && state?.id !== snapshot.id) {
+    const url = new URL(location.href);
+    url.searchParams.delete("new");
+    url.searchParams.set("run", snapshot.id);
+    history.replaceState(history.state, "", url);
   }
   if (snapshot.sceneId && (state?.id !== snapshot.id || !state?.sceneId)) localStorage.setItem(runKey, snapshot.id);
   state = snapshot;
@@ -1928,21 +2322,37 @@ async function review(stage, approved, feedback, additionalBudget) {
 composer.addEventListener("submit", async event => {
   event.preventDefault();
   if (state || $("start").disabled) return;
-  if (!prompt.value.trim()) { problem("输入场景描述后再启动 Agent"); prompt.focus(); return; }
-  $("start").disabled = true;
+  if (!prompt.value.trim()) {
+    problem("输入场景描述后再启动 Agent");
+    locate(composer);
+    prompt.focus({ preventScroll: true });
+    return;
+  }
+  submitting = true;
+  render();
   problem("");
   try {
+    const uploads = assets;
     const draft = await api("/api/runs", post({
-      prompt: prompt.value, assets: assets.map(({ name, size }) => ({ name, size })),
+      prompt: prompt.value,
+      assets: uploads.map(({ name, size, videoId, selectedFrameIds }) => ({
+        name, size, video: videoId ? { id: videoId, frameIds: selectedFrameIds ?? [] } : undefined,
+      })),
+      videoReview: videoReview.confirmed ? { primaryFrameId: videoReview.primaryFrameId, note: videoReview.note } : undefined,
     }));
-    await Promise.all(assets.map((asset, index) => api(`/api/runs/${draft.id}/files/${index}`, { method: "PUT", body: asset.file })));
+    await Promise.all(uploads.map((asset, index) => draft.assets[index].uploaded ? undefined :
+      api(`/api/runs/${draft.id}/files/${index}`, { method: "PUT", body: asset.file })));
     accept(await api(`/api/runs/${draft.id}/action`, post({ action: "start" })));
+    for (const asset of uploads) discardVideo(asset.videoId);
     sessionStorage.setItem(runKey, state.id);
     initial = false;
     void poll(state.id);
     requestAnimationFrame(() => locate(rows.querySelector("[data-row=agent]")));
-  } catch (cause) { problem(cause.message); }
-  finally { $("start").disabled = false; }
+  } catch (cause) {
+    problem(cause.message);
+    locate(composer);
+  }
+  finally { submitting = false; render(); }
 });
 
 function demoAdvance(phase) {
@@ -1982,20 +2392,20 @@ function demoAdvance(phase) {
   const next = { materials_base: "lighting_base", lighting_base: "appearance", appearance: "final" }[phase];
   if (next) demoTimer = setTimeout(() => demoAdvance(next), 1600);
 }
-function reset(forget = true) {
+function reset() {
   clearTimeout(pollTimer);
   clearTimeout(demoTimer);
   expandedCard = undefined;
   expandedHistory.clear();
   if ($("inspector").open) $("inspector").close();
-  if (forget) {
-    if (localStorage.getItem(runKey) === state?.id) localStorage.removeItem(runKey);
-    sessionStorage.removeItem(runKey);
-  }
   startingExport = false;
   exportMessage = "";
   selectedSceneRegion = undefined;
-  for (const asset of assets) if (asset.url?.startsWith("blob:")) URL.revokeObjectURL(asset.url);
+  for (const asset of assets) {
+    if (asset.url?.startsWith("blob:")) URL.revokeObjectURL(asset.url);
+    if (!asset.sampling) discardVideo(asset.videoId);
+  }
+  videoReview = { confirmed: false, note: "" };
   example = false;
   assets = [];
   state = undefined;
@@ -2007,7 +2417,7 @@ function reset(forget = true) {
   requestAnimationFrame(() => frame());
 }
 function demo() {
-  reset(false);
+  reset();
   example = true;
   initial = false;
   assets = demoAssets;
@@ -2020,12 +2430,13 @@ function demo() {
   requestAnimationFrame(() => frame(true));
   demoTimer = setTimeout(() => demoAdvance("geometry"), 850);
 }
-$("new").onclick = () => reset();
+$("new").onclick = () => location.assign("/?new");
 $("demo").onclick = demo;
 
 render();
-const prior = new URLSearchParams(location.search).get("run") || sessionStorage.getItem(runKey) || localStorage.getItem(runKey);
-if (new URLSearchParams(location.search).has("example")) demo();
+const params = new URLSearchParams(location.search);
+const prior = !params.has("new") && (params.get("run") || sessionStorage.getItem(runKey) || localStorage.getItem(runKey));
+if (params.has("example")) demo();
 else if (prior) {
   void api(`/api/runs/${prior}`).then(snapshot => {
     if (state) return;

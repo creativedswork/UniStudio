@@ -62,6 +62,80 @@ try {
   await page.getByRole("button", { name: "移除 reference.png" }).click();
   assert.equal(await page.locator(".node").count(), 1);
 
+  const videoId = "d02902c9-907a-4e87-ab01-f78cb6539fd1";
+  const originalVideoName = "reference (1).webm";
+  const frames = (times, batch) => times.map(timestampSeconds => ({
+    frameId: `${batch}/${timestampSeconds * 1000}`, timestampSeconds, url: "/test-video-frame.png",
+  }));
+  await page.route("**/test-video-frame.png", route => route.fulfill({
+    contentType: "image/png", body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfWQAAAAASUVORK5CYII=", "base64"),
+  }));
+  await page.route(url => url.pathname === "/api/video-inputs" && url.searchParams.get("name") === originalVideoName,
+    route => route.fulfill({ json: { id: videoId, frames: frames([0, 0.25, 0.5], videoId) } }));
+  await page.route(`**/api/video-inputs/${videoId}`, route => {
+    if (route.request().method() === "DELETE") return route.fulfill({ status: 204 });
+    assert.deepEqual(route.request().postDataJSON().timestamps, [0.25, 0.5]);
+    return route.fulfill({ json: { id: videoId, frames: frames([0.25, 0.5], videoId) } });
+  });
+  await page.locator("#files").setInputFiles({
+    name: originalVideoName, mimeType: "video/webm",
+    buffer: Buffer.from("GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwH/////////EU2bdKtNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIG7TbuMU6uEElTDZ1OsggEI7AEAAAAAAABoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmlSrXsYMPQkBNgIRMYXZmV0GETGF2ZhZUrmvIrgEAAAAAAAA/14EBc8WIAAAAAAAAAAGcgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QdzWUA4JCwgRC6gRCagQJVsIRVuYEBElTDZ6xzc6ljwItjxYgAAAAAAAAAAWfImEWjh0VOQ09ERVJEh4tMYXZjIGxpYnZweB9DtnXY54EAo7yBAACAsAIAnQEqEAAQAABHCIWFiIWEiAICAnWqA/gCDP0oAP7/TRL//FhX8WFfxYV/8WFf/PzO7cX85gCjlYEB9ACxAQAFEKwAGAAYWC/0AAgAAA==", "base64"),
+  });
+  await page.getByRole("button", { name: "reference.webm", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector("#inspector[open] video")?.videoWidth === 16);
+  assert.equal(await page.getByRole("link", { name: "下载原视频" }).getAttribute("download"), originalVideoName);
+  await page.keyboard.press("Escape");
+  const videoReview = page.locator('[data-row="video-references"]');
+  await videoReview.getByText("已选 3 / 6 张").waitFor();
+  await videoReview.getByRole("heading", { name: "reference.webm", exact: true }).waitFor();
+  assert.equal(await page.locator("#start").isDisabled(), true);
+  assert.equal(await videoReview.locator(".video-frame-grid .tile").count(), 3);
+  await videoReview.getByLabel("时间点（秒）").fill("0.25，0.5");
+  await videoReview.getByRole("button", { name: "按时间点重取" }).click();
+  await videoReview.getByText("已选 2 / 6 张").waitFor();
+  await videoReview.getByLabel("主视角", { exact: true }).selectOption({ label: "reference.webm · 0.5 秒" });
+  await videoReview.getByLabel("视角调整要求（可选）").fill("入口角度保留窗户");
+  await videoReview.getByRole("button", { name: "确认参考视角" }).click();
+  await videoReview.getByText("已确认 2 张").waitFor();
+  assert.equal(await page.locator("#start").isEnabled(), true);
+  assert.equal(await videoReview.locator(".selected-video-frame").last().getByText("主视角").count(), 1);
+  assert.equal(await videoReview.getByText("入口角度保留窗户").isVisible(), true);
+  await videoReview.getByRole("button", { name: "调整参考视角" }).click();
+  assert.equal(await page.locator("#start").isDisabled(), true);
+  await videoReview.getByRole("button", { name: "确认参考视角" }).click();
+  const startFromReview = videoReview.getByRole("button", { name: "启动 Agent", exact: true });
+  await startFromReview.click();
+  await page.getByRole("alert").getByText("输入场景描述后再启动 Agent").waitFor();
+  assert.equal(await page.locator("#prompt").evaluate(element => element === document.activeElement), true);
+  await page.locator("#prompt").fill("从视频创建街景");
+
+  const runId = "video-review-test";
+  let videoRun;
+  await page.route("**/api/runs", route => {
+    const payload = route.request().postDataJSON();
+    const upload = payload.assets[0];
+    assert.equal(upload.name, originalVideoName);
+    assert.deepEqual(upload.video.frameIds, [`${videoId}/250`, `${videoId}/500`]);
+    assert.equal(payload.videoReview.primaryFrameId, `${videoId}/500`);
+    videoRun = {
+      id: runId, prompt: payload.prompt, videoReview: payload.videoReview, status: "running", connected: true,
+      busy: true, permissions: [], stages: {},
+      assets: [{ name: upload.name, extension: ".webm", size: upload.size, uploaded: true, frames: frames([0.25, 0.5], videoId) }],
+    };
+    return route.fulfill({ status: 201, json: videoRun });
+  });
+  await page.route(`**/api/runs/${runId}/action`, route => {
+    assert.equal(route.request().postDataJSON().action, "start");
+    return route.fulfill({ json: videoRun });
+  });
+  await page.route(`**/api/runs/${runId}`, route => route.fulfill({ json: videoRun }));
+  await startFromReview.click();
+  await page.locator('[data-row="agent"]').waitFor();
+  await page.getByRole("button", { name: "新建画布" }).click();
+  await page.waitForURL("**/?new");
+  await page.locator("#prompt").waitFor();
+  assert.equal(await page.locator(".node").count(), 1);
+
   await page.getByRole("button", { name: "查看示例" }).click();
   await page.getByRole("button", { name: "查看白模场景" }).waitFor({ timeout: 8000 });
   await page.getByRole("button", { name: "适应画布" }).click();
@@ -100,6 +174,8 @@ try {
   await page.screenshot({ path: `${qa}/delivery.png`, animations: "disabled" });
 
   await page.getByRole("button", { name: "新建画布" }).click();
+  await page.waitForURL("**/?new");
+  await page.locator("#prompt").waitFor();
   assert.equal(await page.locator(".node").count(), 1);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForFunction(() => document.querySelector(".composer").getBoundingClientRect().right < window.innerWidth);
@@ -192,7 +268,10 @@ try {
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfWQAAAAASUVORK5CYII=", "base64") }));
   geometryRun.stages.geometry.render = "/structure-fixture.png";
   const structure = geometry.getByRole("button", { name: "结构预览", exact: true });
-  await structure.locator("img").waitFor();
+  const structureImage = geometry.getByRole("button", { name: "查看大图 · 结构预览", exact: true });
+  await structureImage.click();
+  await live.locator('#inspector[open] img[alt="结构预览"]').waitFor();
+  await live.getByRole("button", { name: "关闭预览" }).click();
   await structure.click();
   await geometry.locator("#detail-workflow img").waitFor();
   assert.equal(await live.locator("#inspector").evaluate(dialog => dialog.open), false);
@@ -326,10 +405,42 @@ try {
   run.text = "转椅位置仍可调整。";
   await understanding.getByText(run.text, { exact: true }).waitFor();
   assert.equal(await chair.getAttribute("aria-pressed"), "true");
+
+  await progress.route(/\/understanding-fixture-(?:first|primary|render)\.png$/, route => route.fulfill({
+    contentType: "image/png",
+    body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfWQAAAAASUVORK5CYII=", "base64"),
+  }));
+  run.assets = [{ name: "参考视频.mp4", extension: ".mp4", uploaded: true, frames: [
+    { frameId: "first", timestampSeconds: 0, url: "/understanding-fixture-first.png" },
+    { frameId: "primary", timestampSeconds: 0.5, url: "/understanding-fixture-primary.png" },
+  ] }];
+  run.videoReview = { primaryFrameId: "primary" };
+  const viewingFrame = understanding.getByRole("button", { name: "查看大图 · 主参考帧 · 0.5 秒" });
+  await viewingFrame.waitFor();
+  assert.equal(await viewingFrame.locator("img").getAttribute("src"), "/understanding-fixture-primary.png");
+  await understanding.locator(".scene-map").waitFor({ state: "hidden" });
+  await progress.getByRole("button", { name: "适应画布" }).click();
+  await viewingFrame.click();
+  await progress.locator('#inspector[open] img[alt="主参考帧 · 0.5 秒"]').waitFor();
+  await progress.keyboard.press("Escape");
+  await understanding.getByText("查看构图标注", { exact: true }).click();
+  await understanding.locator(".scene-map").waitFor();
+  activeStage.render = "/understanding-fixture-render.png";
+  const viewingRender = understanding.getByRole("button", { name: "查看大图 · 主视角渲染 · 外观" });
+  await viewingRender.waitFor();
+  assert.equal(await viewingRender.locator("img").getAttribute("src"), "/understanding-fixture-render.png");
+  await understanding.locator(".scene-map").waitFor();
+  assert.equal(await chair.getAttribute("aria-pressed"), "true");
+  delete activeStage.render;
+  delete run.videoReview;
+  run.assets = [];
+
   await agentSummary.press("Space");
   await understanding.waitFor({ state: "hidden" });
 
   Object.assign(activeStage, { ready: false, status: "edit" });
+  await badge.getByText("Agent 已暂停").waitFor();
+  run.text = "需要保留目前的暖色灯光吗？";
   await badge.getByText("等待你的回复").waitFor();
   await appearanceNode.getByRole("button", { name: "外观", exact: true }).click();
   const workflowDetails = progress.locator("#detail-workflow");
@@ -355,6 +466,33 @@ try {
   Object.assign(activeStage, { ready: false, job: "failed", status: "edit", error: "test error" });
   await badge.getByText("场景操作失败", { exact: true }).waitFor();
   await flow.waitFor({ state: "hidden" });
+
+  const litMaterial = "/material-fixture-scene.png";
+  const neutralMaterial = "/material-fixture-neutral.png";
+  await progress.route(/\/material-fixture-(?:scene|neutral)\.png$/, route => route.fulfill({
+    contentType: "image/png",
+    body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfWQAAAAASUVORK5CYII=", "base64"),
+  }));
+  const materialDiagnostic = { name: "iteration-6-material-diagnostic.png", label: "中性光材质检查", url: neutralMaterial };
+  run.stages.materials_base = {
+    phase: "materials_base", iteration: 7, render: litMaterial, attachments: [materialDiagnostic],
+  };
+  const material = progress.locator("[data-row=materials_base]");
+  await material.getByText("场景渲染图 · 第 7 版").waitFor();
+  assert.equal(await material.getByRole("button", { name: "查看场景渲染图" }).locator("img").getAttribute("src"), litMaterial);
+  materialDiagnostic.name = "iteration-7-material-diagnostic.png";
+  await material.getByText("中性光材质检查 · 第 7 版").waitFor();
+  assert.equal(await material.getByRole("button", { name: "查看中性光材质检查" }).locator("img").getAttribute("src"), neutralMaterial);
+  assert.equal(await progress.locator("[data-row=materials_base-assets]").count(), 0);
+  await progress.getByRole("button", { name: "适应画布" }).click();
+  await material.getByRole("button", { name: "基础材质", exact: true }).click();
+  const materialImage = material.locator("#detail-workflow img");
+  await materialImage.waitFor();
+  assert.equal(await materialImage.getAttribute("src"), neutralMaterial);
+  await material.getByRole("button", { name: "场景渲染图", exact: true }).click();
+  assert.equal(await materialImage.getAttribute("src"), litMaterial);
+  await material.getByRole("button", { name: "基础材质", exact: true }).click();
+  delete run.stages.materials_base;
 
   Object.assign(run, { phase: "final", stages: { ...run.stages,
     final: { phase: "final", iteration: 6, purpose: "delivery", status: "completed", files: [] },
@@ -402,8 +540,16 @@ try {
   } }));
   Object.assign(final, { glb: "/delivery-fixture.glb", render: "/delivery-fixture.png",
     previewAssets: [{ name: "render-profile.json", url: "/delivery-profile.json" }] });
+  const deliveryImage = progress.locator('#inspector[open] img[alt="最终交付"]');
+  await delivery.getByRole("button", { name: "查看交付预览", exact: true }).click();
+  await deliveryImage.waitFor();
+  await progress.getByRole("button", { name: "关闭预览" }).click();
   await delivery.getByRole("button", { name: "最终交付", exact: true }).click();
   await delivery.locator("#detail-workflow").waitFor();
+  await workflowDetails.getByRole("button", { name: "Blender 渲染图", exact: true }).click();
+  await workflowDetails.getByRole("button", { name: "查看大图 · 最终交付", exact: true }).click();
+  await deliveryImage.waitFor();
+  await progress.getByRole("button", { name: "关闭预览" }).click();
   await delivery.getByRole("button", { name: "打开 3D 预览 · 最终交付", exact: true }).click();
   const renderCamera = progress.getByRole("button", { name: "回到渲染视角", exact: true });
   await renderCamera.waitFor();
@@ -430,6 +576,56 @@ try {
   await progress.getByRole("button", { name: "关闭预览" }).click();
   await pluginFrame.waitFor({ state: "detached" });
 
+  const heatmapFile = "b".repeat(64) + ".png";
+  const lightingHeatmap = `/api/runs/workflow-test/previews/${heatmapFile}`;
+  await progress.route(`**${lightingHeatmap}`, route => route.fulfill({
+    contentType: "image/png",
+    body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfWQAAAAASUVORK5CYII=", "base64"),
+  }));
+  const lighting = {
+    phase: "lighting_base", iteration: 9, revisionId: null, status: "awaiting_review",
+    ready: true, modification: "grant", decision: { reviewId: "lighting-10", reviewedIteration: 10, remainingRounds: 0 },
+    comparison: { iteration: 8, views: { reference: lightingHeatmap, "reference-3": lightingHeatmap } },
+  };
+  Object.assign(run, { connected: true, busy: false, phase: "lighting_base", status: "idle", stages: { lighting_base: lighting } });
+  const lightingComparison = progress.locator("[data-row=lighting_base-comparison]");
+  await progress.getByRole("button", { name: "适应画布" }).click();
+  await lightingComparison.getByRole("button", { name: "阶段评估", exact: true }).click();
+  const explanation = lightingComparison.getByRole("heading", { name: "热力图差异对比说明", exact: true });
+  await explanation.waitFor();
+  assert.ok((await explanation.boundingBox()).y < (await lightingComparison.locator("#detail-workflow img").boundingBox()).y);
+  const lightingStage = progress.locator("[data-row=lighting_base]");
+  await lightingStage.getByRole("button", { name: "基础灯光", exact: true }).click();
+  await lightingStage.getByRole("heading", { name: "确认这一版", exact: true }).waitFor();
+  const reviseFromAssessment = lightingStage.getByRole("button", { name: "按评估反馈修改", exact: true });
+  assert.equal(await reviseFromAssessment.count(), 0);
+  lighting.comparison.iteration = 10;
+  lighting.differences = { iteration: 10, gaps: [
+    { reference: "reference", observation: "路面反光偏白", correction: "压低路面高光" },
+  ] };
+  await reviseFromAssessment.click();
+  const iterationForm = lightingStage.locator(".feedback-form");
+  assert.equal(await iterationForm.getByRole("textbox").count(), 0);
+  assert.equal(await iterationForm.getByLabel("追加轮数").inputValue(), "1");
+  await iterationForm.getByLabel("追加轮数").fill("2");
+  let autoIteration;
+  await progress.unroute("**/api/runs/workflow-test/action");
+  await progress.route("**/api/runs/workflow-test/action", route => {
+    autoIteration = route.request().postDataJSON();
+    Object.assign(run, { status: "running", busy: true });
+    Object.assign(lighting, { status: "edit", ready: false });
+    return route.fulfill({ json: run });
+  });
+  await iterationForm.getByRole("button", { name: "开始迭代" }).click();
+  await iterationForm.waitFor({ state: "hidden" });
+  const { feedback, ...reviewRequest } = autoIteration;
+  assert.deepEqual(reviewRequest, {
+    action: "review", phase: "lighting_base", iteration: 9, reviewId: "lighting-10", revisionId: null, approved: false, additionalBudget: 2,
+  });
+  for (const expected of ["第 10 版阶段评估", "第 9 版检查点", "路面反光偏白", "压低路面高光",
+    "images=global_diff", "reference-3", heatmapFile]) assert.ok(feedback.includes(expected), expected);
+  run.busy = false;
+
   const heatmapStage = { phase: "final", iteration: 6, render: "/heatmap-fixture.png", comparison: {
     iteration: 6, views: { reference: "/heatmap-fixture.png" },
   }, recommendation: { key: "geometry-review", targetPhase: "geometry", reason: "木屋轮廓偏离参考图", scope: ["木屋主体"], remainingHops: 2, actionable: true } };
@@ -446,6 +642,9 @@ try {
   await heatmap.getByText("建议回溯到几何").waitFor();
   assert.equal(await heatmap.getAttribute("data-feedback-target"), "geometry");
   await heatmap.getByRole("button", { name: "查看热力图差异对比" }).click();
+  await progress.locator('#inspector[open] img[alt="热力图差异对比"]').waitFor();
+  await progress.getByRole("button", { name: "关闭预览" }).click();
+  await heatmap.getByRole("button", { name: "阶段评估", exact: true }).click();
   await heatmap.locator("#detail-workflow img").waitFor();
   await workflowDetails.getByText("木屋轮廓偏离参考图", { exact: true }).waitFor();
   let backpropInput;
@@ -502,6 +701,29 @@ try {
   await firstRound.click();
   await heatmap.getByText("第 6 版", { exact: false }).waitFor();
   assert.equal(await branch.getAttribute("data-feedback"), "final-comparison");
+
+  const revisedGeometry = run.branches[0].stages.geometry;
+  Object.assign(revisedGeometry, { job: "done", status: "edit", objects: [], glb: undefined,
+    revision: { active: true, spent: 0, budget: 1 } });
+  Object.assign(run, { busy: false, text: "规划补丁已通过审阅。Studio 已进入几何复核阶段，剩余 1 轮。" });
+  await geometryNode.getByText("可继续本次修订").waitFor();
+  await geometryNode.getByText("本次修订基于现有几何").waitFor();
+  await geometryDetail.press("Space");
+  const resume = workflowDetails.getByRole("button", { name: "继续本次修订" });
+  await resume.waitFor();
+  assert.equal(await workflowDetails.getByRole("textbox", { name: "回复 Agent" }).count(), 0);
+  let resumeInput;
+  await progress.unroute(actionUrl);
+  await progress.route(actionUrl, route => {
+    resumeInput = route.request().postDataJSON();
+    run.busy = true;
+    return route.fulfill({ json: run });
+  });
+  await resume.press("Enter");
+  await geometryNode.getByText("Agent 正在处理").waitFor();
+  assert.equal(resumeInput.action, "message");
+  assert.match(resumeInput.text, /继续已授权的几何修订.*第 7 版.*按现有授权范围和剩余轮数/s);
+  await geometryDetail.press("Space");
 
   run.branches[0].stages.final = { ...heatmapStage, iteration: 8, comparison: { ...heatmapStage.comparison, iteration: 8 }, recommendation: undefined };
   Object.assign(run, { phase: "final", busy: false });
@@ -571,8 +793,21 @@ try {
   await secondRound.click();
   await derivedGeometry.waitFor();
   assert.equal(await currentRevision.getAttribute("data-fork"), `${historical.id}:geometry`);
+  const previousCanvas = progress.url();
+  run.busy = true;
+  run.permissions = [{ id: "pending", title: "授权修订", options: [] }];
+  await progress.locator("[data-row=agent]").getByText("等待你授权", { exact: true }).waitFor();
+  await progress.getByRole("button", { name: "新建画布", exact: true }).click();
+  await progress.waitForURL("**/?new");
+  await progress.locator("#start").waitFor();
+  await progress.reload();
+  await progress.locator("#start").waitFor();
+  assert.equal(await progress.locator("[data-row=agent]").count(), 0);
+  await progress.goBack();
+  await progress.waitForURL(previousCanvas);
+  await progress.locator("[data-row=agent]").getByText("等待你授权", { exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log("横向画布、Agent 场景理解、对象缩略图、阶段轮数、白模预览、运行态动效、导出恢复、热力图回溯分支和移动端均通过");
+  console.log("视频参考视角确认、横向画布、Agent 场景理解、对象缩略图、阶段轮数、白模预览、运行态动效、导出恢复、热力图回溯分支和移动端均通过");
 } finally {
   await browser.close();
 }

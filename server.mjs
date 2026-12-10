@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, createReadStream } from "node:fs";
 import { createServer } from "node:http";
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { join, extname, resolve, sep } from "node:path";
@@ -14,30 +14,53 @@ const root = fileURLToPath(new URL("./", import.meta.url));
 const pluginRoot = resolve(root, process.env.UNIBLENDER_ROOT || "../CodexBlenderPlugin");
 const pluginViewerFile = join(pluginRoot, "dist", "widget.html");
 const runsRoot = join(root, ".canova/runs/studio");
+const videoInputsRoot = join(runsRoot, "video-inputs");
 const port = Number(process.env.STUDIO_PORT || 4370);
 const mcpPort = Number(process.env.STUDIO_MCP_PORT || 4412);
 const mcpOrigin = `http://127.0.0.1:${mcpPort}`;
 const origin = `http://127.0.0.1:${port}`;
 const hostnames = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
 const stages = new Set(["geometry", "composition", "materials", "lighting", "materials_base", "lighting_base", "appearance", "final"]);
-const formats = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".glb": "model/gltf-binary" };
+const formats = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".glb": "model/gltf-binary",
+  ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska",
+};
+const assetTypes = "PNG、JPG、WebP、GLB、MP4、MOV、WebM 和 MKV";
 const previewResources = /^(?:render-profile[.]json|scene-graph[.]json|environment[.]exr|background[.]exr|lightmap-\d+[.]png)$/;
 const runs = new Map();
+const videoInputs = new Map();
 const runIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const referencePattern = /^reference(?:-[2-6])?$/;
+const videoFramePattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/\d{1,13}$/;
+const maxAssetSize = 32 * 1024 * 1024;
+const maxReferenceViews = 6;
 let managed;
 let rpcID = 0;
 
+const assetName = z.string().min(1).max(255);
+const videoFrameId = z.string().regex(videoFramePattern);
 const runRequest = z.object({
   prompt: z.string().min(1).max(20000).refine(value => value.trim().length > 0),
-  assets: z.array(z.object({ name: z.string().min(1).max(255), size: z.number().int().positive().max(32 * 1024 * 1024) })).max(4),
+  assets: z.array(z.object({
+    name: assetName, size: z.number().int().positive().max(maxAssetSize),
+    video: z.object({ id: z.string().regex(runIdPattern), frameIds: z.array(videoFrameId).max(maxReferenceViews) }).optional(),
+  })).max(4),
+  videoReview: z.object({ primaryFrameId: videoFrameId.optional(), note: z.string().trim().max(2000) }).optional(),
 });
+
+const isVideo = extension => formats[extension]?.startsWith("video/");
+const isImage = extension => formats[extension]?.startsWith("image/");
 
 function validFile(bytes, extension) {
   const start = bytes.subarray(0, 12);
   if (extension === ".png") return start.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"));
   if (extension === ".jpg" || extension === ".jpeg") return start.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"));
   if (extension === ".webp") return start.subarray(0, 4).toString() === "RIFF" && start.subarray(8, 12).toString() === "WEBP";
+  if (extension === ".mp4" || extension === ".mov") {
+    const atom = start.toString("ascii", 4, 8);
+    return start.length === 12 && (atom === "ftyp" || extension === ".mov" && ["moov", "mdat", "free", "wide"].includes(atom));
+  }
+  if (extension === ".webm" || extension === ".mkv") return start.subarray(0, 4).equals(Buffer.from("1a45dfa3", "hex"));
   return extension === ".glb" && bytes.length >= 20 && start.subarray(0, 4).toString() === "glTF" &&
     start.readUInt32LE(4) === 2 && start.readUInt32LE(8) === bytes.length;
 }
@@ -126,9 +149,9 @@ function runState(run) {
   return {
     id: run.id, prompt: run.prompt, status: run.status, connected: Boolean(run.sessionId), busy: run.busy, text: run.text, activity: run.activity,
     error: run.error, sceneId: run.sceneId, exportStarting: Boolean(run.exportStarting), phase: run.phase, sceneStatus: run.sceneStatus, stages: run.stages, stageBudgets: run.stageBudgets,
-    branches: run.branches, branchId: run.branchId, understanding: run.understanding,
-    assets: run.assets.map(({ name, size, extension, uploaded }, index) => ({
-      name, size, extension, uploaded, url: `/api/runs/${run.id}/files/${index}`,
+    branches: run.branches, branchId: run.branchId, understanding: run.understanding, videoReview: run.videoReview,
+    assets: run.assets.map(({ name, size, extension, uploaded, frames }, index) => ({
+      name, size, extension, uploaded, frames, url: `/api/runs/${run.id}/files/${index}`,
     })),
     permissions: [...run.permissions.values()].map(({ id, title, details, options }) => ({ id, title, details, options })),
   };
@@ -196,6 +219,48 @@ function assetPath(run, index) {
   return join(run.directory, `upload-${index + 1}${run.assets[index].extension}`);
 }
 
+async function sampleVideo(input, timestamps) {
+  if (input.sampling) throw error("正在提取参考视角", 409);
+  input.sampling = true;
+  try {
+    await ensureService();
+    const { frames } = await mcpCall("scene_video_frames", { video: { local_path: input.path }, timestamps });
+    if (!frames?.length || frames.some(frame => !videoFramePattern.test(frame.frameId) || !Number.isFinite(frame.timestampSeconds))) {
+      throw error("没有找到可用画面");
+    }
+    input.frames = frames.map(({ frameId, timestampSeconds }) => ({ frameId, timestampSeconds, url: `/api/video-frames/${frameId}` }));
+    return { id: input.id, frames: input.frames };
+  } catch (cause) {
+    const duration = /^Choose timestamps before the video ends at ([\d.]+) seconds\./.exec(cause.message)?.[1];
+    if (duration) throw error(`时间点需要小于 ${duration} 秒`);
+    throw error("无法提取参考视角。请确认视频可播放，并检查本机已安装 ffmpeg 和 ffprobe。", 422);
+  } finally {
+    input.sampling = false;
+  }
+}
+
+function reviewedReferences(run) {
+  const images = run.assets.flatMap((asset, index) => isImage(asset.extension) ? [{ local_path: assetPath(run, index) }] : []);
+  const frames = run.assets.flatMap(asset => asset.frames ?? []);
+  const primary = frames.find(frame => frame.frameId === run.videoReview.primaryFrameId);
+  const ordered = primary && !images.length ? [primary, ...frames.filter(frame => frame !== primary)] : frames;
+  return [...images, ...ordered.map(({ frameId }) => ({ video_frame: frameId }))];
+}
+
+function sendVideo(request, response, path, { extension, size }) {
+  const headers = { "Content-Type": formats[extension], "Accept-Ranges": "bytes" };
+  const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range ?? "");
+  if (range && (range[1] || range[2])) {
+    const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+    const end = range[1] && range[2] ? Math.min(size - 1, Number(range[2])) : size - 1;
+    if (start >= size || start > end) return response.writeHead(416, { ...headers, "Content-Range": `bytes */${size}` }).end();
+    response.writeHead(206, { ...headers, "Content-Length": end - start + 1, "Content-Range": `bytes ${start}-${end}/${size}` });
+    return createReadStream(path, { start, end }).on("error", () => response.destroy()).pipe(response);
+  }
+  response.writeHead(200, { ...headers, "Content-Length": size });
+  return createReadStream(path).on("error", () => response.destroy()).pipe(response);
+}
+
 async function start(run) {
   run.busy = true;
   run.status = "connecting";
@@ -229,13 +294,20 @@ async function start(run) {
       mcpServers: [{ type: "http", name: "uni_blender_scene", url: `${origin}/mcp/${run.id}`, headers: [] }],
     });
     run.sessionId = session.sessionId;
-    const attachments = run.assets.map(({ name, extension }, index) => ({
-      name, uploadPosition: index + 1, kind: extension === ".glb" ? "provided_glb" : "reference_image",
+    const attachments = run.assets.map(({ name, extension, frames }, index) => ({
+      name, uploadPosition: index + 1,
+      kind: extension === ".glb" ? "provided_glb" : isVideo(extension) ? "reference_video" : "reference_image",
       ...(extension === ".glb" ? { pathInSceneInputs: `studio/upload-${index + 1}.glb` } : { local_path: assetPath(run, index) }),
+      ...(frames ? { confirmedFrames: frames.map(({ frameId, timestampSeconds }) => ({ frameId, timestampSeconds })) } : {}),
     }));
     const context = [
       "以下是用户的原始场景描述，调用 scene_create 时复制该描述的原文。",
-      "请按照工作区 AGENTS.md 执行。若是场景任务，先新建场景。若附件包含参考图，按上传顺序把它们传入 scene_create.references，附件序号使用 uploadPosition。",
+      "请按照工作区 AGENTS.md 执行。场景任务使用 scene_create 创建场景。参考图按上传顺序传入 references。仅有图片参考时，使用 uploadPosition 填写 attachmentNumber。",
+      ...(run.videoReview ? [
+        "用户已在 Studio 确认视频参考帧。首次调用 scene_create 时，使用下方已确认的 references。根据这些画面和用户的视角调整要求规划场景及相机。",
+        `已确认的 references\n${JSON.stringify(reviewedReferences(run))}`,
+        ...(run.videoReview.note ? [`用户的视角调整要求\n${run.videoReview.note}`] : []),
+      ] : []),
       "Studio 会把 provided_glb 放到新建场景的 inputs 子目录下。需要用于场景时将用户提供的模型作为 existing 资产规划，并通过 scene_edit 导入，绑定稳定的 scene_node_id。保留原材质及实际比例。",
       "几何阶段完成对象映射后，在推进到构图前调用 scene_preview 并等待白模 GLB 就绪。Studio 使用其中的 scene_node_id 渲染每个对象的缩略图。仍按技能提交几何审阅。",
       '几何阶段调用 scene_edit 时，在代码开头添加一行 Python 注释 # studio-geometry: ["node-id"]，用 JSON 数组列出此次实际创建或修改的场景节点 ID。Studio 用它显示对应资产的生成状态。',
@@ -258,8 +330,8 @@ async function start(run) {
 
 async function saveRun(run) {
   if (!run.sceneId) return;
-  const { prompt, assets, sceneId, phase, sceneStatus, stages, stageBudgets, exportIssue, branches, branchId, understanding } = run;
-  const value = JSON.stringify({ version: 1, prompt, assets, sceneId, phase, sceneStatus, stages, stageBudgets, exportIssue, branches, branchId, understanding });
+  const { prompt, assets, sceneId, phase, sceneStatus, stages, stageBudgets, exportIssue, branches, branchId, understanding, videoReview } = run;
+  const value = JSON.stringify({ version: 1, prompt, assets, sceneId, phase, sceneStatus, stages, stageBudgets, exportIssue, branches, branchId, understanding, videoReview });
   if (value === run.saved) return;
   const file = join(run.directory, "studio.json");
   run.saving = (run.saving ?? Promise.resolve()).then(async () => {
@@ -449,9 +521,12 @@ async function sceneViewerState(run, viewer, lane, pathname) {
   const names = new Set([...archived.keys(), ...nativeFiles]);
   const artifacts = [...names].map(name => ({ name, url: archived.get(name) ?? `${pathname}/asset/${name}` }));
   artifacts.push(...(stage.views ?? []));
-  const references = run.assets.map((asset, index) => ({ asset, index })).filter(({ asset }) => asset.extension !== ".glb")
+  const uploadedImages = run.assets.map((asset, index) => ({ asset, index })).filter(({ asset }) => isImage(asset.extension))
     .map(({ asset, index }, position) => ({ name: asset.name, assetName: position ? `reference-${position + 1}` : "reference",
       url: `/api/runs/${run.id}/files/${index}` }));
+  const snapshot = run.assets.some(asset => isVideo(asset.extension)) ?
+    await mcpCall("scene_get", { sceneId: run.sceneId, images: "none" }).catch(() => undefined) : undefined;
+  const references = snapshot?.references?.map(({ name, label, assetName, url }) => ({ name, label, assetName, url })) ?? uploadedImages;
   const iteration = stage.iteration;
   const live = delivery ? await readyLivePreview(run, lane, iteration) : undefined;
   if (live) artifacts.push(...live.images);
@@ -747,6 +822,11 @@ async function refreshScene(run) {
 async function proxyMcp(request, response, run) {
   if (request.method !== "POST") return response.writeHead(405, { Allow: "POST" }).end();
   const message = await readJson(request, 24 * 1024 * 1024);
+  if (message.method === "tools/call" && message.params?.name === "scene_create" && !run.sceneId && run.videoReview) {
+    const args = message.params.arguments ??= {};
+    delete args.reference;
+    args.references = reviewedReferences(run);
+  }
   const upstream = await fetch(`${mcpOrigin}/mcp`, {
     method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
     body: JSON.stringify(message), signal: AbortSignal.timeout(120_000),
@@ -845,6 +925,7 @@ async function action(run, input) {
   if (input.action === "start") {
     if (run.sceneId) throw error("当前工作区已有场景", 409);
     if (run.busy || run.sessionId || run.assets.some(asset => !asset.uploaded)) throw error("上传完成后才能启动 Agent", 409);
+    if (run.assets.some(asset => isVideo(asset.extension)) && !run.videoReview) throw error("请先确认视频参考视角", 409);
     void start(run);
     return;
   }
@@ -909,7 +990,7 @@ const mime = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=u
 const server = createServer(async (request, response) => {
   try {
     if (!hostnames.has(request.headers.host)) throw error("只允许从本机打开 Studio", 421);
-    const pathname = new URL(request.url, origin).pathname;
+    const { pathname, searchParams } = new URL(request.url, origin);
     const pageOrigin = request.headers.origin;
     const evidenceRoute = request.method === "GET" && /^\/api\/runs\/([a-f0-9-]+)\/evidence\/([a-f0-9-]+)$/.exec(pathname);
     const viewerRoute = request.method === "GET" &&
@@ -952,15 +1033,6 @@ const server = createServer(async (request, response) => {
       const embedded = widget.replace("<body>", "<body data-browser-preview data-studio-preview>")
         .replace("</head>", '<style>[data-studio-preview] #render-backend:has(option[value="threert"]:enabled){display:inline-block}</style></head>')
         .replace("</body>", `<script>
-        const backend = document.getElementById("render-backend");
-        const option = backend.querySelector('option[value="threert"]');
-        const ready = new MutationObserver(() => {
-          if (option.disabled) return;
-          ready.disconnect();
-          backend.value = "threert";
-          backend.dispatchEvent(new Event("change"));
-        });
-        ready.observe(option, { attributes: true, attributeFilter: ["disabled"] });
         document.addEventListener("keydown", event => {
           if (event.key === "Escape" && !document.querySelector("dialog[open]")) parent.postMessage("unistudio:close-preview", "*");
         });
@@ -979,18 +1051,90 @@ const server = createServer(async (request, response) => {
       if (!branch.evidence) throw error("回溯依据暂未加载", 404);
       return json(response, branch.evidence);
     }
+    if (request.method === "POST" && pathname === "/api/video-inputs") {
+      const name = assetName.parse(searchParams.get("name"));
+      const extension = extname(name).toLowerCase();
+      if (!isVideo(extension)) throw error("请选择 MP4、MOV、WebM 或 MKV 视频");
+      const bytes = await bytesOf(request, maxAssetSize);
+      if (!validFile(bytes, extension)) throw error("文件内容与所选格式不符");
+      const id = randomUUID();
+      const path = join(videoInputsRoot, id + extension);
+      await mkdir(videoInputsRoot, { recursive: true });
+      await writeFile(path, bytes, { flag: "wx", mode: 0o600 });
+      const input = { id, name, path, size: bytes.length };
+      try {
+        const result = await sampleVideo(input);
+        videoInputs.set(id, input);
+        return json(response, result, 201);
+      } catch (cause) {
+        await rm(path, { force: true });
+        throw cause;
+      }
+    }
+    const videoInputRoute = /^\/api\/video-inputs\/([a-f0-9-]+)$/.exec(pathname);
+    if (videoInputRoute) {
+      const input = videoInputs.get(videoInputRoute[1]);
+      if (!input) throw error("视频已失效，请重新添加", 404);
+      if (request.method === "DELETE") {
+        if (input.sampling) throw error("正在提取参考视角", 409);
+        videoInputs.delete(input.id);
+        await rm(input.path, { force: true });
+        return response.writeHead(204).end();
+      }
+      if (request.method === "POST") {
+        const { timestamps } = z.object({ timestamps: z.array(z.number().nonnegative()).min(1).max(12).optional() })
+          .parse(await readJson(request, 2048));
+        return json(response, await sampleVideo(input, timestamps));
+      }
+    }
+    const frameId = pathname.startsWith("/api/video-frames/") && pathname.slice("/api/video-frames/".length);
+    if (request.method === "GET" && videoFramePattern.test(frameId)) {
+      const [batch, timestamp] = frameId.split("/");
+      const bytes = await readFile(join(runsRoot, ".video-frames", batch, `${timestamp}.jpg`))
+        .catch(() => { throw error("参考画面不存在", 404); });
+      return response.writeHead(200, { "Content-Type": formats[".jpg"], "Cache-Control": "private, max-age=86400" }).end(bytes);
+    }
     if (request.method === "POST" && pathname === "/api/runs") {
       const payload = runRequest.parse(await readJson(request));
       const id = randomUUID();
-      const assets = payload.assets.map(asset => {
-        const extension = extname(asset.name).toLowerCase();
-        if (!Object.hasOwn(formats, extension)) throw error("仅支持 PNG、JPG、WebP 和 GLB");
-        return { ...asset, extension, uploaded: false };
+      const staged = new Map();
+      const assets = payload.assets.map(({ name, size, video }, index) => {
+        const extension = extname(name).toLowerCase();
+        if (!Object.hasOwn(formats, extension)) throw error(`仅支持 ${assetTypes}`);
+        const asset = { name, size, extension, uploaded: Boolean(video) };
+        if (video) {
+          const input = videoInputs.get(video.id);
+          if (!isVideo(extension) || !input || input.name !== name || input.size !== size) throw error("视频已失效，请重新添加", 409);
+          asset.frames = video.frameIds.map(id => {
+            const frame = input.frames.find(frame => frame.frameId === id);
+            if (!frame) throw error("参考视角已更新，请重新确认", 409);
+            return frame;
+          });
+          staged.set(index, input.path);
+        }
+        return asset;
       });
+      const { videoReview } = payload;
+      if (videoReview || staged.size) {
+        const frames = assets.flatMap(asset => asset.frames?.map(frame => frame.frameId) ?? []);
+        const imageCount = assets.filter(asset => isImage(asset.extension)).length;
+        if (!videoReview || staged.size !== assets.filter(asset => isVideo(asset.extension)).length ||
+            !frames.length || new Set(frames).size !== frames.length || imageCount + frames.length > maxReferenceViews ||
+            (!imageCount && !frames.includes(videoReview.primaryFrameId))) {
+          throw error("请确认至少一个视频参考视角。图片和视频参考视角合计最多六张。", 409);
+        }
+      }
       const directory = join(runsRoot, "projects", id);
       await mkdir(directory, { recursive: true });
-      const run = { id, directory, prompt: payload.prompt, assets, status: "draft", busy: false, text: "",
+      const run = { id, directory, prompt: payload.prompt, assets, videoReview, status: "draft", busy: false, text: "",
         activity: "", error: "", phase: null, sceneId: null, sceneStatus: null, stages: {}, permissions: new Map(), previews: new Map() };
+      try {
+        for (const [index, path] of staged) await link(path, assetPath(run, index));
+      } catch (cause) {
+        await rm(directory, { force: true, recursive: true });
+        if (cause.code === "ENOENT") throw error("视频已失效，请重新添加", 409);
+        throw cause;
+      }
       runs.set(id, run);
       return json(response, runState(run), 201);
     }
@@ -1029,7 +1173,9 @@ const server = createServer(async (request, response) => {
           return json(response, { uploaded: true });
         }
         if (request.method === "GET" && asset.uploaded) {
-          return response.writeHead(200, { "Content-Type": formats[asset.extension] }).end(await readFile(assetPath(run, index)));
+          const path = assetPath(run, index);
+          if (isVideo(asset.extension)) return sendVideo(request, response, path, asset);
+          return response.writeHead(200, { "Content-Type": formats[asset.extension] }).end(await readFile(path));
         }
       }
       if (!api[2] && request.method === "GET") {
