@@ -31,21 +31,23 @@
       <canvas id="edges" aria-hidden="true"></canvas>
       <canvas id="flow" aria-hidden="true" hidden></canvas>
       <div id="graph">
+        <div id="round-frames"></div>
         <form id="composer" class="node composer">
           <div class="composer-head">
             <div class="stamp prompt-stamp icon" data-icon="prompt" aria-hidden="true"></div>
             <div>
               <label for="prompt">创建场景</label>
-              <p>描述场景，也可以添加参考图或 3D 资产。</p>
+              <p>描述场景，也可以添加图片、视频或 3D 资产。</p>
             </div>
           </div>
           <textarea id="prompt" maxlength="20000" rows="3" placeholder="例如，在高山峡谷里建一座木屋，清晨的光从左侧山口照进来。"></textarea>
           <div id="problem" class="problem" role="alert" hidden></div>
           <div class="composer-actions">
-            <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.glb" hidden>
+            <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.glb,.mp4,.mov,.webm,.mkv" hidden>
             <button class="attach quiet" id="attach" type="button"><span class="icon" data-icon="clip" aria-hidden="true"></span><span>添加资产</span><small id="file-count"></small></button>
             <button class="primary" id="start" type="submit"><span class="icon" data-icon="spark" aria-hidden="true"></span>启动 Agent</button>
           </div>
+          <button class="quiet review-video-link" id="review-video" type="button" hidden>查看视频参考视角</button>
           <div class="port" aria-hidden="true"></div>
         </form>
         <div id="rows"></div>
@@ -72,6 +74,8 @@
     </div>
     <div id="detail-body"></div>
     <div id="detail-actions"></div>
+    <p id="preview-help" hidden>拖动旋转 · 滚轮或双指缩放 · WASD 移动</p>
   </dialog>
+  <section id="detail-workflow" class="card-details" hidden></section>
 </body>
 </html>
