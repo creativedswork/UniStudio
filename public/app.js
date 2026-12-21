@@ -75,6 +75,11 @@ const maxReferenceViews = 6;
 let videoReview = { confirmed: false, note: "" };
 let submitting = false;
 let deleting = false;
+let deleteTarget = null;
+let canvasListItems = [];
+let canvasListLoaded = false;
+let canvasListLoading = false;
+let canvasDrawerOpen = false;
 let tripoStudioAuth = { authorized: false, loaded: false };
 let authorizingTripo = false;
 let liveStageController;
@@ -341,6 +346,7 @@ new ResizeObserver(wire).observe(graph);
 new ResizeObserver(() => { if (initial) frame(); }).observe(canvas);
 
 canvas.addEventListener("wheel", event => {
+  if (event.target.closest("#canvas-drawer, #canvas-drawer-backdrop")) return;
   if (event.target.closest("textarea, select, .agent-content, .card-details, .video-review-body, .history-stack-list") && !event.ctrlKey && !event.metaKey) return;
   const geometry = event.target.closest(".geometry-cards");
   if (geometry && geometry.scrollHeight > geometry.clientHeight && !event.shiftKey && !event.ctrlKey && !event.metaKey) return;
@@ -354,6 +360,7 @@ canvas.addEventListener("wheel", event => {
   zoom(view.scale * Math.exp(-event.deltaY * .0017), event.clientX - rect.left, event.clientY - rect.top);
 }, { passive: false });
 canvas.addEventListener("pointerdown", event => {
+  if (event.target.closest("#canvas-drawer, #canvas-drawer-backdrop")) return;
   if (event.button !== 1 && (event.button !== 0 || event.target.closest("button, input, textarea, select, a, summary, .agent-content, .card-details") ||
       (event.target.closest(".node") && !space && $("pan").getAttribute("aria-pressed") !== "true"))) return;
   if (event.target.closest(".view-tools")) return;
@@ -4791,11 +4798,17 @@ function buildFallbackLiveStage() {
     modelUrl: obj.model,
   }));
   let sceneGlb = null;
-  for (const p of ["final", "composition", "geometry", "layout"]) {
-    const url = lane[p]?.glb || lane[p]?.fallbackGlb?.url;
-    if (url) { sceneGlb = { url, phase: p, iteration: lane[p]?.iteration ?? 0 }; break; }
+  let renderUrl = null;
+  for (const p of ["final", "appearance", "lighting_base", "materials_base", "lighting", "materials", "composition", "geometry", "layout"]) {
+    const st = lane[p];
+    if (!st) continue;
+    if (!sceneGlb) {
+      const url = st.glb || st.fallbackGlb?.url;
+      if (url) sceneGlb = { url, phase: p, iteration: st.iteration ?? 0 };
+    }
+    if (!renderUrl && st.render) renderUrl = st.render;
+    if (sceneGlb && renderUrl) break;
   }
-  const latest = latestMainRender();
   return {
     phase: state.phase || "planning",
     status: state.sceneStatus || state.status || "edit",
@@ -4803,7 +4816,7 @@ function buildFallbackLiveStage() {
     primaryCamera: lane.layout?.layoutAnchors?.primaryCamera ?? null,
     nodes,
     sceneGlb,
-    renderUrl: latest?.image || null,
+    renderUrl,
   };
 }
 
@@ -5627,6 +5640,9 @@ composer.addEventListener("submit", async event => {
     accept(await api(`/api/runs/${draft.id}/action`, post({ action: "start" })));
     for (const asset of uploads) discardVideo(asset.videoId);
     sessionStorage.setItem(runKey, state.id);
+    localStorage.setItem(runKey, state.id);
+    history.replaceState(history.state, "", `/?run=${encodeURIComponent(state.id)}`);
+    void refreshCanvasList({ silent: true });
     initial = false;
     void poll(state.id);
     requestAnimationFrame(() => locate(rows.querySelector("[data-row=agent]")));
@@ -5698,11 +5714,17 @@ function reset() {
   }
   liveStageBooting = false;
   liveStageMode = "orbit";
+  liveStageModeManual = false;
+  lastAppliedStageMode = "orbit";
+  lastObservedStagePhase = null;
   liveStageVisible = true;
   liveStageInteractive = false;
   liveStagePeek = false;
   liveStageFocused = null;
   liveStageHoveredIds = [];
+  pinnedStagePreview = null;
+  liveStageShowRender = false;
+  lastLiveStageRunId = null;
   activeGeometryFocusHandler = null;
   example = false;
   assets = [];
@@ -5730,16 +5752,194 @@ function demo() {
   requestAnimationFrame(() => frame(true));
   demoTimer = setTimeout(() => demoAdvance("geometry"), 850);
 }
-function openDeleteConfirm() {
-  if (!state?.id || example || deleting) return;
-  $("delete-note").textContent = state.prompt.trim().split("\n")[0] || "当前画布";
+function formatRelativeTime(iso) {
+  const ts = Date.parse(iso || "");
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  const d = new Date(ts);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function canvasStatusBadge(item) {
+  if (item.busy) return { text: "处理中", cls: "is-busy" };
+  if (item.status === "failed") return { text: "异常", cls: "is-failed" };
+  if (item.phase === "final" && item.sceneStatus === "done") return { text: "已完成", cls: "is-done" };
+  if (item.connected) return { text: "已连接", cls: "is-live" };
+  return { text: "已保存", cls: "" };
+}
+
+function renderCanvasList() {
+  const countEl = $("canvas-list-count");
+  const totalEl = $("canvas-drawer-total");
+  const listEl = $("canvas-drawer-list");
+  if (!listEl) return;
+  const total = canvasListItems.length;
+  if (countEl) {
+    countEl.textContent = String(total);
+    countEl.hidden = !canvasListLoaded || total === 0;
+  }
+  if (totalEl) totalEl.textContent = String(total);
+  if (!canvasDrawerOpen) return;
+
+  const query = ($("canvas-drawer-filter")?.value || "").trim().toLowerCase();
+  const filtered = query
+    ? canvasListItems.filter(item => {
+        const phaseLabel = stages[item.phase] || item.phase || "";
+        return (
+          item.title.toLowerCase().includes(query) ||
+          item.prompt.toLowerCase().includes(query) ||
+          phaseLabel.toLowerCase().includes(query) ||
+          item.id.toLowerCase().includes(query)
+        );
+      })
+    : canvasListItems;
+
+  if (canvasListLoading && !canvasListLoaded) {
+    listEl.replaceChildren(node("div", "canvas-drawer-empty", "正在加载画布列表…"));
+    return;
+  }
+  if (!filtered.length) {
+    listEl.replaceChildren(node("div", "canvas-drawer-empty", query ? "没有匹配的画布" : "暂无已保存的画布，点击「+ 新建」开始创建。"));
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const item of filtered) {
+    const isActive = Boolean(state?.id && !example && state.id === item.id);
+    const card = node("div", `canvas-item${isActive ? " is-active" : ""}`);
+    card.setAttribute("role", "listitem");
+    card.tabIndex = 0;
+    card.addEventListener("click", () => void openCanvas(item.id));
+    card.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        void openCanvas(item.id);
+      }
+    });
+
+    const thumb = node("div", "canvas-item-thumb");
+    if (item.thumbnail) {
+      const img = node("img");
+      img.src = item.thumbnail;
+      img.alt = "";
+      img.loading = "lazy";
+      img.onerror = () => { thumb.textContent = stages[item.phase] || "3D"; };
+      thumb.append(img);
+    } else {
+      thumb.textContent = stages[item.phase] || "新画布";
+    }
+
+    const body = node("div", "canvas-item-body");
+    const title = node("div", "canvas-item-title", item.title);
+    title.title = item.prompt || item.title;
+
+    const meta = node("div", "canvas-item-meta");
+    const st = canvasStatusBadge(item);
+    const phaseName = stages[item.phase] || "规划";
+    const badge = node("span", `canvas-item-badge ${st.cls}`);
+    badge.append(node("i"), document.createTextNode(`${phaseName} · ${st.text}`));
+    meta.append(badge);
+    if (item.iteration > 0) meta.append(node("span", "", `第 ${item.iteration} 版`));
+    meta.append(node("span", "canvas-item-time", formatRelativeTime(item.updatedAt)));
+
+    body.append(title, meta);
+
+    const delBtn = node("button", "canvas-item-del", "×");
+    delBtn.type = "button";
+    delBtn.title = "删除画布";
+    delBtn.setAttribute("aria-label", `删除画布 ${item.title}`);
+    delBtn.addEventListener("click", event => {
+      event.stopPropagation();
+      openDeleteConfirm({ id: item.id, title: item.title });
+    });
+
+    card.append(thumb, body, delBtn);
+    fragment.append(card);
+  }
+  listEl.replaceChildren(fragment);
+}
+
+async function refreshCanvasList({ silent = false } = {}) {
+  if (canvasListLoading) return;
+  canvasListLoading = true;
+  if (!silent) renderCanvasList();
+  try {
+    const data = await api("/api/runs");
+    canvasListItems = Array.isArray(data?.runs) ? data.runs : [];
+    canvasListLoaded = true;
+  } catch {
+    // Keep existing list on transient error.
+  } finally {
+    canvasListLoading = false;
+    renderCanvasList();
+  }
+}
+
+function openCanvasDrawer() {
+  canvasDrawerOpen = true;
+  $("canvas-drawer").hidden = false;
+  $("canvas-drawer-backdrop").hidden = false;
+  $("canvas-list-btn").setAttribute("aria-expanded", "true");
+  renderCanvasList();
+  void refreshCanvasList();
+  requestAnimationFrame(() => $("canvas-drawer-filter")?.focus());
+}
+
+function closeCanvasDrawer() {
+  if (!canvasDrawerOpen) return;
+  canvasDrawerOpen = false;
+  $("canvas-drawer").hidden = true;
+  $("canvas-drawer-backdrop").hidden = true;
+  $("canvas-list-btn").setAttribute("aria-expanded", "false");
+}
+
+async function openCanvas(id) {
+  if (!id) return;
+  if (state?.id === id && !example) {
+    closeCanvasDrawer();
+    return;
+  }
+  closeCanvasDrawer();
+  reset();
+  try {
+    const snapshot = await api(`/api/runs/${id}`);
+    initial = false;
+    accept(snapshot);
+    sessionStorage.setItem(runKey, id);
+    localStorage.setItem(runKey, id);
+    history.replaceState(history.state, "", `/?run=${encodeURIComponent(id)}`);
+    requestAnimationFrame(() => frame(true));
+    void poll(id);
+    renderCanvasList();
+  } catch (cause) {
+    problem(cause.message || "无法加载该画布");
+  }
+}
+
+function openDeleteConfirm(target = null) {
+  if (deleting) return;
+  const resolved = target && target.id
+    ? target
+    : (state?.id && !example ? { id: state.id, title: state.prompt.trim().split("\n")[0] || "当前画布" } : null);
+  if (!resolved) return;
+  deleteTarget = resolved;
+  $("delete-note").textContent = resolved.title || "当前画布";
   $("delete-problem").textContent = "";
   $("delete-problem").hidden = true;
   $("confirm-delete").showModal();
 }
 async function deleteCanvas() {
-  if (!state?.id || example || deleting) return;
-  const id = state.id;
+  const target = deleteTarget ?? (state?.id && !example ? { id: state.id } : null);
+  if (!target?.id || deleting) return;
+  const id = target.id;
+  const isCurrent = state?.id === id && !example;
   deleting = true;
   $("delete-problem").hidden = true;
   $("delete-confirm").disabled = true;
@@ -5748,7 +5948,7 @@ async function deleteCanvas() {
   $("delete-close").disabled = true;
   render();
   try {
-    clearTimeout(pollTimer);
+    if (isCurrent) clearTimeout(pollTimer);
     try {
       await api(`/api/runs/${id}`, { method: "DELETE" });
     } catch (cause) {
@@ -5756,13 +5956,19 @@ async function deleteCanvas() {
     }
     if (sessionStorage.getItem(runKey) === id) sessionStorage.removeItem(runKey);
     if (localStorage.getItem(runKey) === id) localStorage.removeItem(runKey);
-    history.replaceState(history.state, "", "/");
+    canvasListItems = canvasListItems.filter(item => item.id !== id);
+    deleteTarget = null;
     $("confirm-delete").close();
-    reset();
+    if (isCurrent) {
+      history.replaceState(history.state, "", "/");
+      reset();
+    }
+    renderCanvasList();
+    void refreshCanvasList({ silent: true });
   } catch (cause) {
     $("delete-problem").textContent = cause.message || "删除失败，请重试";
     $("delete-problem").hidden = false;
-    if (state?.id === id) pollTimer = setTimeout(() => void poll(id), 1000);
+    if (isCurrent && state?.id === id) pollTimer = setTimeout(() => void poll(id), 1000);
   } finally {
     deleting = false;
     $("delete-confirm").disabled = false;
@@ -5772,18 +5978,38 @@ async function deleteCanvas() {
     render();
   }
 }
-$("delete").onclick = openDeleteConfirm;
-$("delete-cancel").onclick = () => { if (!deleting) $("confirm-delete").close(); };
-$("delete-close").onclick = () => { if (!deleting) $("confirm-delete").close(); };
+$("delete").onclick = () => openDeleteConfirm();
+$("delete-cancel").onclick = () => { if (!deleting) { deleteTarget = null; $("confirm-delete").close(); } };
+$("delete-close").onclick = () => { if (!deleting) { deleteTarget = null; $("confirm-delete").close(); } };
 $("delete-confirm").onclick = () => void deleteCanvas();
 $("confirm-delete").addEventListener("cancel", event => {
   if (deleting) event.preventDefault();
+  else deleteTarget = null;
+});
+$("canvas-list-btn").onclick = () => {
+  if (canvasDrawerOpen) closeCanvasDrawer();
+  else openCanvasDrawer();
+};
+$("canvas-drawer-close").onclick = closeCanvasDrawer;
+$("canvas-drawer-backdrop").onclick = closeCanvasDrawer;
+$("canvas-drawer-filter").addEventListener("input", renderCanvasList);
+$("canvas-drawer-new").onclick = () => {
+  closeCanvasDrawer();
+  history.replaceState(history.state, "", "/?new");
+  reset();
+  requestAnimationFrame(() => prompt.focus());
+};
+window.addEventListener("keydown", event => {
+  if (event.key === "Escape" && canvasDrawerOpen && !$("confirm-delete").open && !$("inspector").open) {
+    closeCanvasDrawer();
+  }
 });
 $("new").onclick = () => location.assign("/?new");
 $("demo").onclick = demo;
 
 render();
 void refreshTripoStudioAuth();
+void refreshCanvasList({ silent: true });
 const params = new URLSearchParams(location.search);
 const prior = !params.has("new") && (params.get("run") || sessionStorage.getItem(runKey) || localStorage.getItem(runKey));
 if (params.has("example")) demo();

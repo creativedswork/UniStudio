@@ -19,6 +19,7 @@
     </div>
     <div class="header-actions">
       <span class="connection" id="connection"><i></i>本地工作区</span>
+      <button id="canvas-list-btn" class="quiet canvas-list-trigger" type="button" aria-expanded="false" aria-controls="canvas-drawer"><span>画布列表</span><small id="canvas-list-count" hidden></small></button>
       <button id="demo" class="quiet" type="button">查看示例</button>
       <button id="delete" class="quiet danger" type="button" hidden>删除画布</button>
       <button id="new" class="quiet" type="button" hidden>新建画布</button>
@@ -114,6 +115,23 @@
       <button id="fit" type="button" title="适应画布" aria-label="适应画布"><span class="icon" data-icon="fit" aria-hidden="true"></span></button>
     </nav>
     <span class="canvas-hint">滚动缩放 · Shift + 滚动横向平移</span>
+    <div id="canvas-drawer-backdrop" class="canvas-drawer-backdrop" hidden></div>
+    <aside id="canvas-drawer" class="canvas-drawer" aria-label="画布列表" hidden>
+      <div class="canvas-drawer-head">
+        <div class="canvas-drawer-title">
+          <h2>画布列表</h2>
+          <span id="canvas-drawer-total" class="canvas-drawer-total">0</span>
+        </div>
+        <div class="canvas-drawer-head-actions">
+          <button type="button" id="canvas-drawer-new" class="primary canvas-drawer-new">+ 新建</button>
+          <button type="button" id="canvas-drawer-close" class="quiet" aria-label="关闭画布列表" title="关闭画布列表"><span class="icon" data-icon="close" aria-hidden="true"></span></button>
+        </div>
+      </div>
+      <div class="canvas-drawer-search">
+        <input id="canvas-drawer-filter" type="search" placeholder="搜索场景描述、阶段或 ID…" autocomplete="off">
+      </div>
+      <div id="canvas-drawer-list" class="canvas-drawer-list" role="list"></div>
+    </aside>
   </main>
 
   <dialog id="inspector" aria-labelledby="detail-title">

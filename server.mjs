@@ -1761,6 +1761,77 @@ async function saveRun(run) {
   await run.saving;
 }
 
+function summarizeRunCard(id, record, mtimeMs, live) {
+  const activeBranch = record.branchId && Array.isArray(record.branches)
+    ? record.branches.find(b => b?.id === record.branchId)
+    : undefined;
+  const stageSources = [activeBranch?.stages, record.stages].filter(Boolean);
+  const phaseOrder = ["final", "appearance", "lighting_base", "materials_base", "lighting", "materials", "composition", "geometry", "layout"];
+  let thumbnail = record.liveStage?.renderUrl && String(record.liveStage.renderUrl).startsWith("/api/runs/")
+    ? record.liveStage.renderUrl
+    : null;
+  let iteration = Number.isFinite(record.liveStage?.iteration) ? record.liveStage.iteration : 0;
+  for (const src of stageSources) {
+    for (const p of phaseOrder) {
+      const st = src?.[p];
+      if (!st) continue;
+      if (Number.isFinite(st.iteration) && st.iteration > iteration) iteration = st.iteration;
+      if (!thumbnail && typeof st.render === "string" && st.render.startsWith("/api/runs/")) {
+        thumbnail = st.render;
+      }
+    }
+  }
+  const assetList = Array.isArray(record.assets) ? record.assets : [];
+  if (!thumbnail) {
+    const imgIdx = assetList.findIndex(a => a?.uploaded && isImage(a.extension));
+    if (imgIdx >= 0) thumbnail = `/api/runs/${id}/files/${imgIdx}`;
+  }
+  const rawPrompt = String(record.prompt || "").trim();
+  const title = rawPrompt.split(/\r?\n/)[0]?.slice(0, 120) || "未命名场景";
+  return {
+    id,
+    sceneId: record.sceneId ?? null,
+    title,
+    prompt: rawPrompt.slice(0, 240),
+    phase: live?.phase ?? record.phase ?? null,
+    sceneStatus: live?.sceneStatus ?? record.sceneStatus ?? null,
+    status: live ? live.status : "saved",
+    busy: Boolean(live?.busy),
+    connected: Boolean(live?.agent),
+    agentProvider: live?.agentProvider ?? record.agentProvider ?? "codex",
+    iteration,
+    assetCount: assetList.length,
+    thumbnail,
+    updatedAt: new Date(mtimeMs || Date.now()).toISOString(),
+  };
+}
+
+async function listRuns() {
+  const projectsRoot = join(runsRoot, "projects");
+  const byId = new Map();
+  const entries = await readdir(projectsRoot, { withFileTypes: true }).catch(() => []);
+  await Promise.all(entries.map(async entry => {
+    if (!entry.isDirectory() || !runIdPattern.test(entry.name)) return;
+    const id = entry.name;
+    const file = join(projectsRoot, id, "studio.json");
+    try {
+      const [raw, info] = await Promise.all([readFile(file, "utf8"), stat(file)]);
+      const record = JSON.parse(raw);
+      if (record?.version !== 1 || !/^scene_[a-f0-9-]+$/.test(record.sceneId || "")) return;
+      const live = runs.get(id);
+      if (live?.deleted) return;
+      byId.set(id, summarizeRunCard(id, live ?? record, info.mtimeMs, live));
+    } catch {
+      // Skip incomplete/corrupt folders cleanly.
+    }
+  }));
+  for (const [id, live] of runs) {
+    if (live.deleted || byId.has(id)) continue;
+    byId.set(id, summarizeRunCard(id, live, Date.now(), live));
+  }
+  return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 async function loadRun(id) {
   if (runs.has(id)) return runs.get(id);
   if (!runIdPattern.test(id)) return undefined;
@@ -4027,6 +4098,9 @@ const server = createServer(async (request, response) => {
       const bytes = await readFile(join(runsRoot, ".video-frames", batch, `${timestamp}.jpg`))
         .catch(() => { throw error("参考画面不存在", 404); });
       return response.writeHead(200, { "Content-Type": formats[".jpg"], "Cache-Control": "private, max-age=86400" }).end(bytes);
+    }
+    if (request.method === "GET" && pathname === "/api/runs") {
+      return json(response, { runs: await listRuns() });
     }
     if (request.method === "POST" && pathname === "/api/runs") {
       const payload = runRequest.parse(await readJson(request));
