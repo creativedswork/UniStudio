@@ -13,7 +13,7 @@ function twoObjectGlb({ renderCamera = false } = {}) {
     cameras: renderCamera ? [{ type: "perspective", perspective: { aspectRatio: 1, yfov: .71, znear: .01, zfar: 50 } }] : undefined,
     nodes: [
       { extras: { scene_node_id: "chair" }, children: [1], translation: [2, 0, 0] },
-      { mesh: 0 }, { mesh: 1, extras: { scene_node_id: "screen" } },
+      { mesh: 0, extras: { scene_node_id: "chair_seat" } }, { mesh: 1, extras: { scene_node_id: "screen" } },
       ...(renderCamera ? [{ name: "Reference Camera 1", camera: 0, translation: [.8, 1, 5] }] : []),
     ],
     meshes: [0, 1].map(POSITION => ({ primitives: [{ attributes: { POSITION } }] })),
@@ -47,6 +47,11 @@ page.on("pageerror", error => errors.push(error.message));
 try {
   await page.goto(`http://127.0.0.1:${process.env.STUDIO_PORT || 4370}/`);
   assert.equal(await page.locator(".node").count(), 1);
+  assert.equal(await page.locator("#delete").isHidden(), true);
+  const agentSelect = page.getByRole("combobox", { name: "Agent" });
+  assert.equal(await agentSelect.inputValue(), "codex");
+  const provider = page.getByRole("combobox", { name: "3D 资产生成服务" });
+  assert.equal(await provider.inputValue(), "auto");
   await page.screenshot({ path: `${qa}/blank.png`, animations: "disabled" });
   await page.locator("#files").setInputFiles([{
     name: "reference.png",
@@ -108,17 +113,21 @@ try {
   await page.getByRole("alert").getByText("输入场景描述后再启动 Agent").waitFor();
   assert.equal(await page.locator("#prompt").evaluate(element => element === document.activeElement), true);
   await page.locator("#prompt").fill("从视频创建街景");
+  await agentSelect.selectOption({ label: "Antigravity" });
+  await provider.selectOption({ label: "Tripo CLI" });
 
   const runId = "video-review-test";
   let videoRun;
   await page.route("**/api/runs", route => {
     const payload = route.request().postDataJSON();
     const upload = payload.assets[0];
+    assert.equal(payload.agentProvider, "antigravity");
+    assert.equal(payload.assetProvider, "tripo");
     assert.equal(upload.name, originalVideoName);
     assert.deepEqual(upload.video.frameIds, [`${videoId}/250`, `${videoId}/500`]);
     assert.equal(payload.videoReview.primaryFrameId, `${videoId}/500`);
     videoRun = {
-      id: runId, prompt: payload.prompt, videoReview: payload.videoReview, status: "running", connected: true,
+      id: runId, prompt: payload.prompt, agentProvider: payload.agentProvider, assetProvider: payload.assetProvider, videoReview: payload.videoReview, status: "running", connected: true,
       busy: true, permissions: [], stages: {},
       assets: [{ name: upload.name, extension: ".webm", size: upload.size, uploaded: true, frames: frames([0.25, 0.5], videoId) }],
     };
@@ -128,16 +137,41 @@ try {
     assert.equal(route.request().postDataJSON().action, "start");
     return route.fulfill({ json: videoRun });
   });
-  await page.route(`**/api/runs/${runId}`, route => route.fulfill({ json: videoRun }));
+  let deletedRun = false;
+  await page.route(`**/api/runs/${runId}`, route => {
+    if (route.request().method() === "DELETE") {
+      deletedRun = true;
+      return route.fulfill({ json: { deleted: true, id: runId, sceneId: null } });
+    }
+    return route.fulfill({ json: videoRun });
+  });
   await startFromReview.click();
   await page.locator('[data-row="agent"]').waitFor();
-  await page.getByRole("button", { name: "新建画布" }).click();
-  await page.waitForURL("**/?new");
-  await page.locator("#prompt").waitFor();
-  assert.equal(await page.locator(".node").count(), 1);
+  assert.equal(await page.locator('[data-row="agent"] .stage-title').innerText(), "Antigravity");
+  assert.equal(await agentSelect.inputValue(), "antigravity");
+  assert.equal(await agentSelect.isDisabled(), true);
+  assert.equal(await provider.inputValue(), "tripo");
+  assert.equal(await provider.isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "删除画布" }).isVisible(), true);
+  await page.getByRole("button", { name: "删除画布" }).click();
+  await page.locator("#confirm-delete[open]").waitFor();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await page.locator("#confirm-delete[open]").count(), 0);
+  assert.equal(deletedRun, false);
+  await page.getByRole("button", { name: "删除画布" }).click();
+  await page.locator("#confirm-delete[open]").waitFor();
+  await page.getByRole("button", { name: "确认删除" }).click();
+  await page.waitForFunction(() => !document.querySelector("#confirm-delete")?.open && document.querySelectorAll(".node").length === 1);
+  assert.equal(deletedRun, true);
+  assert.equal(await page.locator("#delete").isHidden(), true);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("unistudio-run")), null);
+  assert.equal(new URL(page.url()).searchParams.has("run"), false);
+  assert.equal(await agentSelect.inputValue(), "codex");
+  assert.equal(await provider.inputValue(), "auto");
 
   await page.getByRole("button", { name: "查看示例" }).click();
   await page.getByRole("button", { name: "查看白模场景" }).waitFor({ timeout: 8000 });
+  assert.equal(await page.locator("#delete").isHidden(), true);
   await page.getByRole("button", { name: "适应画布" }).click();
   await page.waitForFunction(() => document.querySelectorAll(".media img").length >= 8, null, { timeout: 8000 });
   const order = await page.locator("#composer, [data-row=assets], [data-row=agent], [data-row=geometry], [data-row=composition]")
@@ -208,7 +242,8 @@ try {
   assert.equal(glbRequests, 1);
   const geometry = live.locator("[data-row=geometry] .geometry-stage");
   assert.equal(await geometry.locator("[data-wire]").count(), 0);
-  assert.equal(await geometry.locator("[data-geometry-id=planned]").count(), 0);
+  assert.equal(await geometry.locator("[data-geometry-id=planned]").count(), 1);
+  assert.equal(await geometry.locator('[data-geometry-id="planned"]').getAttribute("data-lifecycle"), "planned");
   assert.deepEqual(await live.locator('[data-row=geometry] [data-wire]').evaluateAll(items => items.map(item => item.classList.contains("geometry-stage"))), [true]);
 
   const chairCard = geometry.locator('[data-geometry-id="chair"]');
@@ -267,32 +302,17 @@ try {
   await live.route("**/structure-fixture.png", route => route.fulfill({ contentType: "image/png", body: Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfWQAAAAASUVORK5CYII=", "base64") }));
   geometryRun.stages.geometry.render = "/structure-fixture.png";
-  const structure = geometry.getByRole("button", { name: "结构预览", exact: true });
-  const structureImage = geometry.getByRole("button", { name: "查看大图 · 结构预览", exact: true });
-  await structureImage.click();
-  await live.locator('#inspector[open] img[alt="结构预览"]').waitFor();
-  await live.getByRole("button", { name: "关闭预览" }).click();
-  await structure.click();
-  await geometry.locator("#detail-workflow img").waitFor();
-  assert.equal(await live.locator("#inspector").evaluate(dialog => dialog.open), false);
-  await geometry.getByRole("button", { name: "打开 3D 预览 · 结构预览" }).click();
-  await modelView.waitFor();
-  assert.equal(await live.locator("#detail-body img").count(), 0);
-  await live.getByRole("button", { name: "查看渲染图" }).click();
-  await live.locator("#detail-body img").waitFor();
-  await live.getByRole("button", { name: "查看 3D" }).click();
-  await modelView.waitFor();
-  await live.getByRole("button", { name: "关闭预览" }).click();
+  assert.equal(await geometry.getByRole("button", { name: "结构预览", exact: true }).count(), 0);
 
   const plannedAssets = Array.from({ length: 47 }, (_, index) => ({ id: `asset-${index}`, label: `场景资产 ${index + 1}`, status: "planned" }));
   Object.assign(geometryRun, { phase: "geometry", status: "running", busy: true });
   Object.assign(geometryRun.stages.geometry, { objects: plannedAssets, job: "running", render: undefined });
-  await geometry.getByText("等待首个资产开始生成").waitFor();
-  assert.equal(await geometry.locator(".tile").count(), 0);
-  plannedAssets[0].progress = "building";
   const firstAsset = geometry.locator('[data-geometry-id="asset-0"]');
+  await firstAsset.getByText("待构建").waitFor();
+  assert.equal(await geometry.locator(".tile").count(), 47);
+  plannedAssets[0].progress = "building";
   await firstAsset.getByText("正在生成").waitFor();
-  assert.equal(await geometry.locator(".tile").count(), 1);
+  assert.equal(await geometry.locator(".tile").count(), 47);
   await firstAsset.getByRole("button", { name: "场景资产 1", exact: true }).click();
   await live.getByText("资产正在生成，3D 预览尚未就绪", { exact: true }).waitFor();
   await firstAsset.getByRole("button", { name: "场景资产 1", exact: true }).click();
@@ -306,17 +326,173 @@ try {
   plannedAssets[1].progress = "building";
   await firstAsset.getByText("已构建").waitFor();
   assert.equal(await firstAsset.locator(".geometry-complete").evaluate(element => getComputedStyle(element).animationName), "geometry-check");
-  assert.equal(await geometry.locator(".tile").count(), 2);
+  assert.equal(await geometry.locator(".tile").count(), 47);
   for (const item of plannedAssets.slice(2, 8)) item.status = "built";
   await geometry.locator('[data-geometry-id="asset-7"]').waitFor();
   await live.getByRole("button", { name: "适应画布" }).click();
   await live.screenshot({ path: `${qa}/geometry-stage-lifecycle.png` });
   for (const item of plannedAssets) Object.assign(item, { status: "built", progress: undefined });
-  await live.waitForFunction(() => document.querySelectorAll(".geometry-stage [data-geometry-id]").length === 47);
+  await live.waitForFunction(() => document.querySelectorAll('.geometry-stage [data-geometry-id][data-lifecycle="built"]').length === 47);
   assert.ok(await geometry.locator(".geometry-cards").evaluate(element => element.scrollHeight > element.clientHeight));
   assert.equal(await geometry.locator("[aria-busy=true]").count(), 0);
   await live.setViewportSize({ width: 390, height: 844 });
   assert.equal(await geometry.locator(".geometry-cards").evaluate(element => getComputedStyle(element).gridTemplateColumns.split(" ").length), 2);
+  await live.setViewportSize({ width: 1600, height: 1100 });
+
+  // Verify two-category geometry grouping (Image-to-3D vs Procedural), reference coverage map, and model-reference association.
+  const categorizedRun = {
+    id: "thumbnail-test", prompt: "山城场景", status: "idle", busy: false, phase: "geometry",
+    assets: [
+      { name: "主视图.png", size: 1024, extension: ".png", uploaded: true, url: "/structure-fixture.png" },
+      { name: "侧视图.png", size: 1024, extension: ".png", uploaded: true, url: "/structure-fixture.png" },
+    ],
+    stages: {
+      geometry: {
+        phase: "geometry", iteration: 0, revisionId: null,
+        referenceCoverage: {
+          version: 3,
+          totalObjects: 4, mappedCount: 4,
+          views: [
+            {
+              reference: "reference", name: "主视图.png", url: "/structure-fixture.png",
+              regions: [
+                { id: "v1-tree", nodeId: "broadleaf", label: "阔叶树", layer: "midground", box: [0.25, 0.55, 0.38, 0.7], buildCategory: "image_to_3d", assetKind: "prototype" },
+                { id: "v1-castle", nodeId: "castle", label: "环墙石堡", layer: "midground", box: [0.16, 0.16, 0.66, 0.54], polygon: [[0.16, 0.54], [0.44, 0.16], [0.66, 0.54]], buildCategory: "procedural", assetKind: "procedural_architecture" },
+                { id: "v1-terrain", nodeId: "terrain", label: "草甸谷地", layer: "foreground", box: [0, 0.45, 1, 1], polygon: [[0, 0.45], [0.45, 0.56], [1, 0.48], [1, 1], [0, 1]], buildCategory: "procedural", assetKind: "structure", sceneRole: "terrain" },
+                { id: "v1-mtn-left", nodeId: "mountains", label: "远山", layer: "background", box: [0.02, 0.46, 0.24, 0.58], polygon: [[0.02, 0.56], [0.12, 0.46], [0.24, 0.54], [0.24, 0.58], [0.02, 0.58]], buildCategory: "procedural", assetKind: "structure", sceneRole: "background_envelope" },
+                { id: "v1-mtn-right", nodeId: "mountains", label: "远山", layer: "background", box: [0.76, 0.48, 0.98, 0.6], polygon: [[0.76, 0.54], [0.88, 0.48], [0.98, 0.52], [0.98, 0.6], [0.76, 0.6]], buildCategory: "procedural", assetKind: "structure", sceneRole: "background_envelope" },
+              ],
+            },
+            {
+              reference: "reference-2", name: "侧视图.png", url: "/structure-fixture.png",
+              regions: [
+                { id: "v2-tree", nodeId: "broadleaf", label: "阔叶树", layer: "foreground", box: [0.1, 0.6, 0.22, 0.74], cropBox: [0.1, 0.6, 0.22, 0.74], isCropSource: true, buildCategory: "image_to_3d", assetKind: "prototype" },
+              ],
+            },
+          ],
+        },
+        objects: [
+          {
+            id: "broadleaf", label: "阔叶树", status: "planned", progress: "generated",
+            description: "分枝乔木，圆阔成簇树冠。", buildCategory: "image_to_3d", assetKind: "prototype",
+            provider: "mcp__tripo_studio__tripo_image_to_model", model: "/thumbnail-test.glb",
+            referenceCrop: { reference: "reference-2", box: [0.1, 0.6, 0.22, 0.74], url: "/structure-fixture.png" },
+            preflight: { meshCount: 1, polygonCount: 12000, isWatertight: true, url: "/structure-fixture.png" },
+            referenceLinks: [
+              { reference: "reference", box: [0.25, 0.55, 0.38, 0.7], layer: "midground", traits: "树冠圆阔不规则" },
+              { reference: "reference-2", box: [0.1, 0.6, 0.22, 0.74], cropBox: [0.1, 0.6, 0.22, 0.74], layer: "foreground", traits: "坡脚独立标本" },
+            ],
+          },
+          {
+            id: "castle", label: "环墙石堡", status: "planned",
+            description: "略不对称的山城主体。", buildCategory: "procedural", assetKind: "procedural_architecture",
+            parts: [{ id: "keep", label: "尖顶主塔", status: "planned", description: "最高主塔", references: [{ reference: "reference", box: [0.32, 0.16, 0.55, 0.42] }] }],
+            referenceLinks: [{ reference: "reference", box: [0.16, 0.16, 0.66, 0.54], polygon: [[0.16, 0.54], [0.44, 0.16], [0.66, 0.54]], layer: "midground", distinctIdentity: true, traits: "环形幕墙与尖塔" }],
+            relations: [{ description: "坐落于草甸谷地之上", peers: [{ id: "terrain", label: "草甸谷地" }] }],
+          },
+          {
+            id: "terrain", label: "草甸谷地", status: "planned",
+            description: "连续起伏草坡。", buildCategory: "procedural", assetKind: "structure", sceneRole: "terrain",
+            referenceLinks: [{ reference: "reference", box: [0, 0.45, 1, 1], polygon: [[0, 0.45], [0.45, 0.56], [1, 0.48], [1, 1], [0, 1]], layer: "foreground" }],
+          },
+          {
+            id: "mountains", label: "远山", status: "planned",
+            description: "城堡左右两侧远景山脊。", buildCategory: "procedural", assetKind: "structure", sceneRole: "background_envelope",
+            referenceLinks: [{
+              reference: "reference",
+              box: [0.02, 0.46, 0.98, 0.6],
+              polygon: [[0.02, 0.56], [0.12, 0.46], [0.24, 0.54], [0.24, 0.58], [0.02, 0.58]],
+              regions: [
+                { box: [0.02, 0.46, 0.24, 0.58], polygon: [[0.02, 0.56], [0.12, 0.46], [0.24, 0.54], [0.24, 0.58], [0.02, 0.58]], layer: "background" },
+                { box: [0.76, 0.48, 0.98, 0.6], polygon: [[0.76, 0.54], [0.88, 0.48], [0.98, 0.52], [0.98, 0.6], [0.76, 0.6]], layer: "background" },
+              ],
+              layer: "background",
+              traits: "左右分离远山山脊",
+            }],
+          },
+        ],
+      },
+    },
+  };
+  Object.assign(geometryRun, categorizedRun);
+  await geometry.locator('[data-geometry-group="image_to_3d"]').waitFor();
+  await geometry.locator('[data-geometry-group="procedural"]').waitFor();
+  assert.equal(await geometry.locator("[data-geometry-id]").count(), 4);
+  await geometry.getByText("参考图建模范围").waitFor();
+  // Terrain polygon is visible by default (not muted) and split mountains show 2 polygon shapes with 1 deduplicated legend chip.
+  const terrainShape = geometry.locator('.geometry-coverage .ref-region-shape[data-node-id="terrain"]');
+  assert.equal(await terrainShape.count(), 1);
+  assert.equal(await terrainShape.evaluate(el => el.classList.contains("is-muted")), false);
+  assert.equal(await geometry.locator('.geometry-coverage .ref-region-shape[data-node-id="mountains"]').count(), 2);
+  assert.equal(await geometry.locator('.geometry-coverage .coverage-chip[data-node-id="mountains"]').count(), 1);
+  // Clicking a region on the reference coverage map opens that model's inline reference association panel with extracted polygon cutout.
+  await geometry.locator('.geometry-coverage .coverage-chip[data-node-id="castle"]').click();
+  const castleCard = geometry.locator('[data-geometry-id="castle"]');
+  await castleCard.locator("#detail-workflow .model-ref-panel").waitFor();
+  await castleCard.getByText("参考图关联（出现在 1 张参考图）").waitFor();
+  await castleCard.getByText("包含子部件（1）").waitFor();
+  await castleCard.locator('.model-ref-cutout[data-cutout-type="polygon"] img[src^="data:image/png"]').waitFor();
+  // Clicking split multi-region node (mountains) shows both spotlight cutouts and extracted multi-region polygon cutout.
+  await geometry.locator('.geometry-coverage .coverage-chip[data-node-id="mountains"]').click();
+  const mountainsCard = geometry.locator('[data-geometry-id="mountains"]');
+  await mountainsCard.locator("#detail-workflow .model-ref-panel").waitFor();
+  assert.equal(await mountainsCard.locator("#detail-workflow .ref-focus-shape").count(), 2);
+  await mountainsCard.locator('.model-ref-cutout[data-cutout-type="polygon"] img[src^="data:image/png"]').waitFor();
+  // Clicking the 3D preview launch button on an Image-to-3D model opens the split 3D + Reference inspector modal with prev/next navigation and full-width text layout.
+  const broadleafCard = geometry.locator('[data-geometry-id="broadleaf"]');
+  await broadleafCard.getByRole("button", { name: "打开 3D 预览 · 阔叶树" }).click();
+  await live.locator("#inspector.with-reference .inspector-split").waitFor();
+  await live.locator("#inspector .inspector-reference .model-ref-crop img").waitFor();
+  await live.locator("#inspector #detail-body canvas").waitFor();
+  assert.equal(await live.locator("#detail-nav-count").textContent(), "1 / 4");
+  assert.equal(await live.locator("#detail-prev").isDisabled(), true);
+  assert.equal(await live.locator("#detail-next").isDisabled(), false);
+  await live.locator("#detail-next").click();
+  await live.waitForFunction(() => document.getElementById("detail-title")?.textContent === "环墙石堡");
+  assert.equal(await live.locator("#detail-nav-count").textContent(), "2 / 4");
+  await live.locator('#inspector .model-ref-cutout[data-cutout-type="polygon"] img[src^="data:image/png"]').waitFor();
+  const modalMetaWidth = await live.locator("#inspector .model-ref-meta-list").evaluate(el => el.getBoundingClientRect().width);
+  assert.ok(modalMetaWidth >= 220, `Expected full-width modal text block (>=220px), got ${modalMetaWidth}px`);
+  await live.locator("#detail-prev").click();
+  await live.waitForFunction(() => document.getElementById("detail-title")?.textContent === "阔叶树");
+  await live.getByRole("button", { name: "关闭预览" }).click();
+  // When a newer geometry iteration has not exported its own GLB yet, fallbackGlb preserves built thumbnails and 3D preview launch buttons.
+  geometryRun.stages.geometry.iteration = 3;
+  geometryRun.stages.geometry.glb = undefined;
+  geometryRun.stages.geometry.fallbackGlb = { url: "/thumbnail-test.glb", iteration: 1 };
+  geometryRun.stages.geometry.objects[1].status = "built";
+  await castleCard.getByRole("button", { name: "打开 3D 预览 · 环墙石堡" }).waitFor();
+  // Cached backend PNG thumbnails render directly as <img class="cached-thumb"> without needing GLB download;
+  // built objects without thumbnail or GLB while active show a loading spinner with clear status label.
+  geometryRun.stages.geometry.fallbackGlb = undefined;
+  geometryRun.stages.geometry.objects[1].thumbnail = "/structure-fixture.png";
+  geometryRun.stages.geometry.objects[2].status = "built";
+  geometryRun.busy = true;
+  geometryRun.status = "running";
+  geometryRun.stages.geometry.jobKind = "preview";
+  geometryRun.stages.geometry.job = "running";
+  await castleCard.locator('img.cached-thumb[src="/structure-fixture.png"]').waitFor();
+  const terrainCard = geometry.locator('[data-geometry-id="terrain"]');
+  await terrainCard.locator('.media[data-thumb-state="generating"] .thumb-spinner').waitFor();
+  await terrainCard.getByText("导出预览中…").waitFor();
+  geometryRun.busy = false;
+  geometryRun.status = "idle";
+  geometryRun.stages.geometry.jobKind = undefined;
+  geometryRun.stages.geometry.job = undefined;
+  // Switching a model's build category (Image-to-3D -> Procedural) queues a routing override and submits apply_routing.
+  let routingPayload;
+  await live.route("**/api/runs/thumbnail-test/action", async route => {
+    routingPayload = route.request().postDataJSON();
+    await route.fulfill({ json: geometryRun });
+  });
+  await broadleafCard.getByRole("button", { name: "改用程序化" }).click();
+  await geometry.locator(".geometry-routing-bar").getByText(/已调整 1 项构建方式：阔叶树 → 程序化/).waitFor();
+  await geometry.locator(".geometry-routing-bar").getByRole("button", { name: "发送给 Agent 执行" }).click();
+  await live.waitForFunction(() => !document.querySelector(".geometry-routing-bar"));
+  assert.deepEqual(routingPayload, {
+    action: "apply_routing",
+    changes: [{ nodeId: "broadleaf", label: "阔叶树", category: "procedural" }],
+  });
   const progress = await browser.newPage();
   progress.on("pageerror", error => errors.push(error.message));
   await progress.addInitScript(() => sessionStorage.setItem("unistudio-run", "workflow-test"));
@@ -371,8 +547,21 @@ try {
   await approval.getByText(rawCheck, { exact: true }).waitFor({ state: "hidden" });
   await approval.getByText("查看技术检查记录", { exact: true }).click();
   await approval.getByText(rawCheck, { exact: true }).waitFor();
+  const rawComposition = "Reverting Castle_Outer_Walls restored ref1-castle-sil to 0.127 (87.3% IoU).";
+  activeStage.decision = { reviewId: "castle-review", reviewedIteration: 5, issues: [
+    { id: "c-castle-arch", evidence: rawComposition },
+  ] };
+  activeStage.differences = { iteration: 5, gaps: [
+    { reference: "reference", severity: "minor", scope: ["城堡外墙", "门楼"], observation: rawComposition },
+  ] };
+  const readableFeedback = "主参考图有一处轻微差异，涉及「城堡外墙」、「门楼」。";
+  await approval.locator(".review-summary").getByText(readableFeedback, { exact: true }).waitFor();
+  await approval.getByText(rawComposition, { exact: true }).waitFor({ state: "hidden" });
+  await approval.getByText("查看技术检查记录", { exact: true }).click();
+  await approval.getByText(rawComposition, { exact: true }).waitFor();
   await appearanceNode.getByRole("button", { name: "外观", exact: true }).click();
   delete activeStage.decision;
+  delete activeStage.differences;
 
   run.text = "转椅朝向桌面，右侧窗洞挂有白纱。 [第 1 张](/Users/example/Blender Space/upload (copy).png) · [第 2 张](/api/runs/fixture/files/1)\n" +
     "- 保留朝向和高度。\n![示例图](https://example.test/reference.webp)\n`file:///Users/example/Blender Space/render.jpg`\n" +
@@ -675,9 +864,7 @@ try {
   await workflowDetails.getByText("木屋轮廓偏离参考图", { exact: true }).waitFor();
   await workflowDetails.getByRole("button", { name: "查看修正前第 1 版" }).click();
   await progress.locator("[data-row=geometry] #detail-workflow").getByText("第 1 版", { exact: true }).waitFor();
-  await progress.locator("[data-row=geometry]").getByRole("button", { name: "打开 3D 预览 · 结构预览" }).click();
-  await progress.locator("#detail-body canvas").waitFor();
-  await progress.getByRole("button", { name: "关闭预览" }).click();
+  assert.equal(await progress.locator("[data-row=geometry]").getByRole("button", { name: "打开 3D 预览 · 结构预览" }).count(), 0);
   await geometryNode.getByRole("button", { name: "打开 3D 预览 · 木屋修订版" }).click();
   await progress.locator("#detail-body canvas").waitFor();
   const originalMesh = progress.waitForRequest(/\/geometry-original\.glb$/);
@@ -746,7 +933,10 @@ try {
       scope: ["右桌脚", "竖放书列"],
       comparison: { iteration: 13, views: { reference: "/heatmap-fixture.png", "reference-3": "/heatmap-fixture.png" } },
       differences: { iteration: 13,
-        gaps: [{ observation: "右桌脚与书列裁切有差异。", reference: "reference-3", layer: "macro_composition", selected: true }],
+        gaps: [
+          { observation: "右桌脚与书列裁切有差异。", reference: "reference-3", layer: "macro_composition", selected: true },
+          { observation: rawComposition, reference: "reference", severity: "minor", scope: ["城堡外墙", "门楼"] },
+        ],
         measurements: [{ label: "右桌脚", kind: "silhouette", reference: "reference", iou: 0.13 }],
         hotspots: { reference: [{ id: "G1", reason: "low_contrast" }] },
       },
@@ -764,6 +954,10 @@ try {
   await workflowDetails.getByText("外观第 13 版", { exact: true }).waitFor();
   await workflowDetails.getByText(historical.reason, { exact: true }).waitFor();
   await workflowDetails.getByText("右桌脚与书列裁切有差异。", { exact: true }).waitFor();
+  await workflowDetails.getByText(readableFeedback, { exact: true }).waitFor();
+  await workflowDetails.getByText(rawComposition, { exact: true }).waitFor({ state: "hidden" });
+  await workflowDetails.getByText("查看技术检查记录", { exact: true }).click();
+  await workflowDetails.getByText(rawComposition, { exact: true }).waitFor();
   await workflowDetails.getByText(/右桌脚可见轮廓偏差/).waitFor();
   await workflowDetails.getByText("对比度偏低", { exact: true }).waitFor();
   assert.equal(await workflowDetails.getByRole("button", { name: "授权回溯到几何" }).count(), 0);
@@ -793,6 +987,106 @@ try {
   await secondRound.click();
   await derivedGeometry.waitFor();
   assert.equal(await currentRevision.getAttribute("data-fork"), `${historical.id}:geometry`);
+
+  // Depth evaluation branching: (A) fork parallel geometry branch with modified vs unchanged badges;
+  // (B) fork parallel composition branch when only composition needs adjustment
+  const depthCompositionStage = {
+    phase: "composition", status: "awaiting_review", iteration: 8, ready: true, modification: "scoped",
+    render: "/heatmap-fixture.png", glb: "/geometry-original.glb",
+    decision: { reviewId: "comp-8", reviewedIteration: 8, remainingRounds: 0 },
+    comparison: { kind: "depth", iteration: 8, views: { reference: "/heatmap-fixture.png" } },
+    differences: { iteration: 8, gaps: [], measurements: [], depthMetrics: [
+      { reference: "reference", severity: "moderate_drift", spearman: 0.96, mae: 0.09, nodes: [{ label: "木屋主体", status: "too_far", signedDelta: -0.15 }] },
+    ] },
+    recommendation: {
+      key: "depth-assessment-8", fromAssessment: true, targetPhase: "composition",
+      reason: "深度评估发现构图/深度偏移，几何可保持不变，建议从构图节点分叉迭代。",
+      scope: ["木屋主体"], scopeNodeIds: ["chair"], allowCameraEdit: true, remainingHops: 3, actionable: true,
+      availableTargets: ["geometry", "composition"],
+      nodeOptions: [{ id: "chair", label: "木屋主体" }, { id: "screen", label: "山坡地形" }],
+    },
+  };
+  Object.assign(run, {
+    branchId: undefined, branches: [], phase: "composition", busy: false, connected: true, status: "idle",
+    stages: {
+      geometry: { phase: "geometry", iteration: 5, glb: "/geometry-original.glb", objects: [
+        { id: "chair", label: "木屋主体", status: "built" }, { id: "screen", label: "山坡地形", status: "built" },
+      ] },
+      composition: depthCompositionStage,
+    },
+  });
+  const depthEval = progress.locator("[data-row=composition-comparison]");
+  await depthEval.getByText("深度差异对比").waitFor();
+  await depthEval.getByText("建议从构图分叉修改").waitFor();
+  await progress.getByRole("button", { name: "适应画布" }).click();
+  await depthEval.getByRole("button", { name: "阶段评估", exact: true }).click();
+  let revisePayload;
+  await progress.unroute(actionUrl);
+  await progress.route(actionUrl, route => {
+    revisePayload = route.request().postDataJSON();
+    if (revisePayload.targetPhase === "geometry") {
+      Object.assign(run, {
+        branchId: "geo-branch", phase: "geometry", busy: false,
+        branches: [{
+          id: "geo-branch", sourcePhase: "composition", sourceIteration: 8, targetPhase: "geometry",
+          reason: revisePayload.feedback, scopeNodeIds: ["chair"], scope: ["木屋主体"], unchangedScope: ["山坡地形"],
+          stages: {
+            geometry: { phase: "geometry", iteration: 9, status: "review", glb: "/geometry-revised.glb", objects: [
+              { id: "chair", label: "木屋主体", status: "built", revisionRole: "modified" },
+              { id: "screen", label: "山坡地形", status: "built", revisionRole: "unchanged" },
+            ] },
+          },
+        }],
+      });
+    } else {
+      Object.assign(run, {
+        branchId: "comp-branch", phase: "composition", busy: false,
+        branches: [{
+          id: "comp-branch", sourcePhase: "composition", sourceIteration: 8, targetPhase: "composition",
+          reason: revisePayload.feedback, scopeNodeIds: ["chair"], scope: ["木屋主体"], unchangedScope: ["山坡地形"], allowCameraEdit: true,
+          stages: {
+            composition: { phase: "composition", iteration: 9, status: "edit", render: "/heatmap-fixture.png" },
+          },
+        }],
+      });
+    }
+    return route.fulfill({ json: run });
+  });
+  // (A) Switch target to geometry and fork parallel geometry node with modified/unchanged markers + camera toggle support
+  await workflowDetails.getByLabel("分叉目标节点").selectOption("geometry");
+  await workflowDetails.getByLabel("允许调整相机视角").waitFor();
+  assert.equal(await workflowDetails.getByLabel("允许调整相机视角").isChecked(), true);
+  await workflowDetails.getByRole("button", { name: "从几何节点分叉修改" }).click();
+  assert.equal(revisePayload.action, "revise");
+  assert.equal(revisePayload.targetPhase, "geometry");
+  assert.equal(revisePayload.allowCameraEdit, true);
+  assert.deepEqual(revisePayload.scopeNodeIds, ["chair"]);
+  const geoBranch = progress.locator('[data-row="geo-branch:geometry"]');
+  await geoBranch.getByText("修改 1 项 · 未修改 1 项").waitFor();
+  assert.equal(await geoBranch.locator('[data-geometry-id="chair"]').getAttribute("data-revision-role"), "modified");
+  await geoBranch.locator('[data-geometry-id="chair"]').getByText("已修改", { exact: true }).first().waitFor();
+  assert.equal(await geoBranch.locator('[data-geometry-id="screen"]').getAttribute("data-revision-role"), "unchanged");
+  await geoBranch.locator('[data-geometry-id="screen"]').getByText("未修改", { exact: true }).first().waitFor();
+
+  // (B) Fork parallel composition branch when geometry does not need changes
+  Object.assign(run, { branchId: undefined, branches: [], phase: "composition" });
+  await progress.getByRole("button", { name: "适应画布" }).click();
+  await depthEval.getByRole("button", { name: "阶段评估", exact: true }).click();
+  await workflowDetails.getByRole("button", { name: "从构图分叉修改" }).click();
+  assert.equal(revisePayload.action, "revise");
+  assert.equal(revisePayload.targetPhase, "composition");
+  assert.equal(revisePayload.allowCameraEdit, true);
+  const compBranch = progress.locator('[data-row="comp-branch:composition"]');
+  await compBranch.getByText("几何保持原版").waitFor();
+  await compBranch.getByText(/修改：木屋主体、相机视角/).waitFor();
+  await progress.getByRole("button", { name: "适应画布" }).click();
+  await firstRound.click();
+  assert.equal(await compBranch.getAttribute("data-fork"), "composition");
+  assert.equal(await compBranch.getAttribute("data-feedback"), "composition-comparison");
+  await progress.getByRole("button", { name: "适应画布" }).click();
+  await compBranch.getByRole("button", { name: "构图", exact: true }).click();
+  await workflowDetails.getByRole("button", { name: "查看修订依据" }).waitFor();
+
   const previousCanvas = progress.url();
   run.busy = true;
   run.permissions = [{ id: "pending", title: "授权修订", options: [] }];
