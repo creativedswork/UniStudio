@@ -12,7 +12,7 @@ UniStudio 是一个本地 Blender 场景工作台。输入场景描述，并按�
 
 ## 环境准备
 
-在运行 Studio 的电脑上准备这些环境。只体验内置示例时，准备 Node.js、npm 和浏览器即可。创建真实场景时，另外准备 Blender、UniBlenderScene 和 Codex 登录。
+在运行 Studio 的电脑上准备这些环境。只体验内置示例时，准备 Node.js、npm 和浏览器即可。创建真实场景时，另外准备 Blender、UniBlenderScene 以及 Codex 或 Antigravity 登录。
 
 | 环境 | 要求 |
 | --- | --- |
@@ -21,7 +21,8 @@ UniStudio 是一个本地 Blender 场景工作台。输入场景描述，并按�
 | Blender | Blender 4.5 或更新版本。本地联调使用 Blender 5.1.1。Studio 默认在 macOS 使用标准应用安装路径，在 Linux 从 `PATH` 查找 `blender`。自定义安装位置时，设置 `BLENDER_BIN` 为 Blender 可执行文件的绝对路径。 [Blender 下载](https://www.blender.org/download/) |
 | UniBlenderScene MCP | 在 UniBlenderScene 源码目录安装依赖并构建。点击「启动 Agent」时，Studio 会启动或复用本地 MCP 服务和专用 Blender 进程。下方固定的 v0.10.2 提交支持视频抽帧、热力图和回溯修订。 [UniBlenderScene 源码](https://github.com/creativedswork/UniBlenderScene/tree/3bdb401f4915cb16bfd23ce9085c12dc5039836a) |
 | 视频抽帧 | 导入参考视频时，Blender 服务所在电脑的 `PATH` 需要包含 `ffmpeg` 和 `ffprobe`。 |
-| Codex / ChatGPT | 本地 Agent 通过 Codex ACP 运行。以 ChatGPT 登录为例，安装 Codex CLI 后运行 `codex login status`，需要登录时运行 `codex login` 并在浏览器完成授权。使用 ChatGPT 登录时使用该账号的 Codex 用量。Studio 默认通过 npm 启动 `codex-acp@2.13.0`。 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) · [登录方式](https://learn.chatgpt.com/docs/auth) |
+| Codex / ChatGPT | 选择 Codex 时通过 Codex ACP 运行。以 ChatGPT 登录为例，安装 Codex CLI 后运行 `codex login status`，需要登录时运行 `codex login` 并在浏览器完成授权。使用 ChatGPT 登录时使用该账号的 Codex 用量。Studio 默认通过 npm 启动 `codex-acp@2.13.0`。 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) · [登录方式](https://learn.chatgpt.com/docs/auth) |
+| Antigravity CLI | 选择 Antigravity 时通过 `agy acp` 运行。macOS / Linux 可运行 `curl -fsSL https://antigravity.google/cli/install.sh \| bash`（或 `brew install --cask antigravity-cli`）安装，再运行 `agy acp --login` 完成账号登录，即可在画布的「Agent」下拉框中选择 Antigravity，或通过 `STUDIO_AGENT=antigravity` 设为默认。 [Antigravity 文档](https://antigravity.google/docs) |
 | 网络与磁盘 | 安装源码和依赖需要访问 GitHub 与 npm。为项目上传、Blender 渲染和 GLB 导出预留磁盘空间。 |
 
 生成独立 3D 资产时，可以按场景需求另外配置资产服务。已有 GLB 可以直接上传。 [UniBlenderScene 资产工作流](https://github.com/creativedswork/UniBlenderScene/blob/3bdb401f4915cb16bfd23ce9085c12dc5039836a/skills/blender-scene/references/assets.md)
@@ -33,8 +34,11 @@ UniStudio 是一个本地 Blender 场景工作台。输入场景描述，并按�
 ```text
 请在我的电脑上启动 UniStudio，准备好真实场景所需的环境。
 
-1. 检查 Node.js、npm、Blender、Git 和 Codex CLI。按照 README 的环境要求
-   准备缺少的依赖。运行 codex login status，需要登录时帮我打开登录流程。
+1. 检查 Node.js、npm、Blender、Git，以及 Codex CLI 或 Antigravity CLI（`agy`）。
+   按照 README 的环境要求准备缺少的依赖：使用 Codex 时运行 `codex login status`
+   （未登录则运行 `codex login`）；使用 Antigravity 时确认 `agy --version`
+   （未安装则运行 `curl -fsSL https://antigravity.google/cli/install.sh | bash`），
+   需要登录时运行 `agy acp --login`。
 2. 复用已有的 UniStudio 工作目录，或按 README「手动启动」克隆两个项目。
    将 UniBlenderScene 固定到文档给出的提交。已有依赖目录含本地修改时，
    在单独目录准备依赖，并用 UNIBLENDER_ROOT 指向它。安装依赖并构建 UniBlenderScene。
@@ -55,10 +59,14 @@ git -C CodexBlenderPlugin checkout --detach 3bdb401f4915cb16bfd23ce9085c12dc5039
 (cd CodexBlenderPlugin && npm ci && npm run build)
 cd UniStudio
 npm ci
-codex login status
 ```
 
-如果 Codex 显示未登录，运行 `codex login` 并完成浏览器授权。然后在 UniStudio 目录运行 `npm start`，打开 [UniStudio 本地画布](http://127.0.0.1:4370/)。
+准备至少一个本地 Agent：
+
+- **Codex**：运行 `codex login status`，若未登录则运行 `codex login` 并完成浏览器授权。
+- **Antigravity**：如未安装 `agy`，先运行 `curl -fsSL https://antigravity.google/cli/install.sh | bash`（macOS 也可用 `brew install --cask antigravity-cli`），再运行 `agy acp --login` 完成授权。
+
+然后在 UniStudio 目录运行 `npm start`（如需默认选中 Antigravity，可运行 `STUDIO_AGENT=antigravity npm start`），打开 [UniStudio 本地画布](http://127.0.0.1:4370/)。
 
 如果已克隆 UniBlenderScene 到其他位置，在启动前设置 `UNIBLENDER_ROOT` 指向它。只体验示例时，从已有的 UniStudio 源码目录运行 `npm ci` 和 `npm start`。
 
@@ -85,7 +93,10 @@ codex login status
 | `STUDIO_PORT` | Studio 网页端口 `4370` |
 | `STUDIO_MCP_PORT` | UniBlenderScene MCP 端口 `4412` |
 | `STUDIO_BLENDER_PORT` | 专用 Blender 进程端口 `9977` |
+| `STUDIO_AGENT` | 默认 Agent，可选 `codex`（默认）或 `antigravity` |
 | `STUDIO_CODEX_ACP` | 可指定本地 `codex-acp` 可执行文件 |
+| `STUDIO_ANTIGRAVITY_ACP` | 可指定本地 `agy` 可执行文件（默认使用 `PATH` 中的 `agy`，以 `acp --dangerously-skip-permissions --add-dir <UNIBLENDER_ROOT>` 启动） |
+| `STUDIO_ANTIGRAVITY_ACP_ARGS` | 传递给 `agy acp` 的附加参数（空格分隔） |
 
 在 UniStudio 目录运行 `npm run check` 检查 JavaScript 语法。Studio 运行时可执行 `npm test` 复跑画布交互测试。测试使用 UniBlenderScene 源码中的 Playwright 和本机已安装的 Chromium。
 
@@ -93,7 +104,7 @@ codex login status
 
 ## 与 UniBlenderScene 的关系
 
-**UniStudio 负责画布和交互，UniBlenderScene 负责 Blender 场景工作流。** Studio 通过 ACP（Agent Client Protocol）连接 Codex。Codex 根据场景描述规划任务，再通过 MCP 调用 UniBlenderScene 的场景工具。
+**UniStudio 负责画布和交互，UniBlenderScene 负责 Blender 场景工作流。** Studio 通过 ACP（Agent Client Protocol）连接 Codex 或 Antigravity（`agy acp`）。Agent 根据场景描述规划任务，再通过 MCP 调用 UniBlenderScene 的场景工具。
 
 | 项目 | 职责 |
 | --- | --- |

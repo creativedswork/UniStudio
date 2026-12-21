@@ -20,11 +20,17 @@
     <div class="header-actions">
       <span class="connection" id="connection"><i></i>本地工作区</span>
       <button id="demo" class="quiet" type="button">查看示例</button>
+      <button id="delete" class="quiet danger" type="button" hidden>删除画布</button>
       <button id="new" class="quiet" type="button" hidden>新建画布</button>
     </div>
   </header>
 
   <main id="canvas" aria-label="场景工作流画布">
+    <div id="stage-backdrop" class="stage-backdrop" hidden aria-hidden="true">
+      <div id="live-stage-viewport" class="live-stage-viewport"></div>
+      <img id="live-stage-render" class="live-stage-render" alt="" hidden>
+      <div class="stage-backdrop-scrim"></div>
+    </div>
     <span class="canvas-label"><i aria-hidden="true"></i> 工作流画布</span>
     <p id="workflow-status" class="sr-only" role="status" aria-atomic="true"></p>
     <div id="world">
@@ -41,6 +47,29 @@
             </div>
           </div>
           <textarea id="prompt" maxlength="20000" rows="3" placeholder="例如，在高山峡谷里建一座木屋，清晨的光从左侧山口照进来。"></textarea>
+          <div class="composer-options">
+            <div class="composer-option">
+              <label for="agent-provider">Agent</label>
+              <select id="agent-provider">
+                <option value="codex">Codex</option>
+                <option value="antigravity">Antigravity</option>
+              </select>
+            </div>
+            <div class="composer-option">
+              <label for="asset-provider">3D 资产生成服务</label>
+              <select id="asset-provider">
+                <option value="auto">自动选择</option>
+                <option value="canova">Canova 3D</option>
+                <option value="meshy">Meshy</option>
+                <option value="tripo_studio">Tripo Studio（网页会员）</option>
+                <option value="tripo">Tripo CLI</option>
+              </select>
+            </div>
+          </div>
+          <div id="provider-auth" class="provider-auth" hidden>
+            <span id="provider-auth-status"><i aria-hidden="true"></i><span></span></span>
+            <button id="provider-auth-action" class="quiet" type="button"></button>
+          </div>
           <div id="problem" class="problem" role="alert" hidden></div>
           <div class="composer-actions">
             <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.glb,.mp4,.mov,.webm,.mkv" hidden>
@@ -52,6 +81,26 @@
         </form>
         <div id="rows"></div>
       </div>
+    </div>
+
+    <div id="stage-hud" class="stage-hud" hidden aria-label="背景 3D 舞台控制">
+      <span class="stage-hud-status">
+        <i class="live-dot" aria-hidden="true"></i>
+        <span id="live-stage-phase" class="live-stage-phase">规划</span>
+        <button type="button" id="stage-pin-chip" class="stage-pin-chip" hidden title="当前正在回看历史阶段，点击返回最新实时阶段"></button>
+        <button type="button" id="stage-focus-chip" class="stage-focus-chip" hidden title="点击取消 3D 聚焦并恢复全景"></button>
+        <span id="live-stage-ticker" class="live-stage-ticker">等待场景规划…</span>
+      </span>
+      <span class="stage-hud-divider" aria-hidden="true"></span>
+      <div class="stage-hud-actions">
+        <button type="button" id="stage-retry-btn" class="stage-hud-btn is-danger" hidden title="重新连接 Agent 并从当前进度继续">重试连接</button>
+        <button type="button" id="stage-render-btn" class="stage-hud-btn" aria-pressed="false" hidden title="在 3D 实时场景与 Blender 渲染图之间切换">渲染图</button>
+        <button type="button" id="stage-camera-btn" class="stage-hud-btn" aria-pressed="false" hidden>主相机</button>
+        <button type="button" id="stage-orbit-btn" class="stage-hud-btn" aria-pressed="false" title="拖动旋转背景 3D 场景">旋转 3D</button>
+        <button type="button" id="stage-peek-btn" class="stage-hud-btn" aria-pressed="false" title="淡出节点，全屏观察 3D 建造">纯享 3D</button>
+        <button type="button" id="stage-toggle-btn" class="stage-hud-btn" aria-pressed="true" title="隐藏或显示 3D 背景">3D 背景</button>
+      </div>
+      <div class="stage-hud-progress" aria-hidden="true"><i id="live-stage-progress-fill"></i></div>
     </div>
 
     <button type="button" id="follow" class="follow primary" hidden>定位当前阶段</button>
@@ -69,12 +118,34 @@
 
   <dialog id="inspector" aria-labelledby="detail-title">
     <div class="dialog-head">
-      <div><h2 id="detail-title"></h2><p id="detail-note"></p></div>
-      <button type="button" id="close" class="quiet" aria-label="关闭预览" title="关闭预览"><span class="icon" data-icon="close" aria-hidden="true"></span></button>
+      <div class="dialog-title-group"><h2 id="detail-title"></h2><p id="detail-note"></p></div>
+      <div class="dialog-head-controls">
+        <div id="detail-nav" class="inspector-nav" hidden>
+          <button type="button" id="detail-prev" class="quiet" aria-label="上一个模型">‹ 上一个</button>
+          <span id="detail-nav-count" class="inspector-nav-count" aria-live="polite"></span>
+          <button type="button" id="detail-next" class="quiet" aria-label="下一个模型">下一个 ›</button>
+        </div>
+        <button type="button" id="close" class="quiet" aria-label="关闭预览" title="关闭预览"><span class="icon" data-icon="close" aria-hidden="true"></span></button>
+      </div>
     </div>
     <div id="detail-body"></div>
     <div id="detail-actions"></div>
     <p id="preview-help" hidden>拖动旋转 · 滚轮或双指缩放 · WASD 移动</p>
+  </dialog>
+  <dialog id="confirm-delete" class="confirm-dialog" aria-labelledby="delete-title">
+    <div class="dialog-head">
+      <div>
+        <h2 id="delete-title">删除画布？</h2>
+        <p id="delete-note"></p>
+      </div>
+      <button type="button" id="delete-close" class="quiet" aria-label="取消删除" title="取消删除"><span class="icon" data-icon="close" aria-hidden="true"></span></button>
+    </div>
+    <p class="confirm-copy">将永久删除当前画布和对应的整个本地工作区，包括已上传资产、场景文件、预览渲染与导出结果，且无法恢复。</p>
+    <div id="delete-problem" class="problem" role="alert" hidden></div>
+    <div class="action-line">
+      <button type="button" id="delete-cancel" class="quiet">取消</button>
+      <button type="button" id="delete-confirm" class="danger-solid">确认删除</button>
+    </div>
   </dialog>
   <section id="detail-workflow" class="card-details" hidden></section>
 </body>
